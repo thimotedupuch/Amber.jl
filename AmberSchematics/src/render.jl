@@ -446,7 +446,7 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
             at = tip .+ 0.12 .* outward
             align = outward[1] == 0 ? (:center, outward[2] > 0 ? :bottom : :top) :
                 (outward[1] > 0 ? :left : :right, :center)
-            label = (at, value = drawing.nets[net], align, size = 12, color = palette.net, font = :regular)
+            label = (at, value = get(drawing.net_aliases, net, drawing.nets[net]), align, size = 12, color = palette.net, font = :regular)
             push!(groups, ([label], outward))
         end
         if compact
@@ -470,7 +470,7 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
             end
             at = on_horizontal ? (x, y + 0.14) : (x - 0.14, y)
             align = on_horizontal ? (:center, :bottom) : (:right, :center)
-            label = (at, value = drawing.nets[net], align, size = 13, color = palette.net, font = :bold)
+            label = (at, value = get(drawing.net_aliases, net, drawing.nets[net]), align, size = 13, color = palette.net, font = :bold)
             pushfirst!(groups, ([label], on_horizontal ? (0, 1) : (-1, 0)))
         end
     end

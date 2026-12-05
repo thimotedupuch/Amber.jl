@@ -105,6 +105,11 @@ involved so you can adjust a placement or caption.
 Pass `theme = :dark` to `figure` or `save_schematic` for a dark background
 and a matching wire, symbol, and label palette.
 
+To document a dense design, pass `devices` with the top-level paths to
+display. `net_aliases` provides shorter captions for the displayed nets.
+`connectivity` and wire validation still use the original Amber net
+identities.
+
 ## More examples
 
 - [Five-stage RC ladder](examples/rc_ladder.jl) builds a repeated circuit and routes its shared return.

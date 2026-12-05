@@ -26,6 +26,12 @@ end
     @test only(row.pin for row in rows if row.device == "X" && row.terminal == 1) == "input"
     @test !any(row -> row.device == "X.R", rows)
 
+    detail = schematic(design; devices = [:R, :C], net_aliases = Dict(:output => "signal"))
+    @test connectivity(detail) == filter(row -> row.device in ("R", "C"), rows)
+    @test only(values(detail.net_aliases)) == "signal"
+    @test_throws ArgumentError schematic(design; devices = [:Missing])
+    @test_throws ArgumentError schematic(design; net_aliases = Dict(:output => "input"))
+
     placements = Dict(:V => Placement(0, 0), :R => Placement(4, 0),
         :C => Placement(8, 0; rotation = 90), :X => Placement(0, -4))
     routed = schematic(design; placements, wires = [Wire((:V, 1), (:R, 1);

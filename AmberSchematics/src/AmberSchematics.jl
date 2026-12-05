@@ -73,6 +73,7 @@ end
 struct Schematic
     components::Vector{Component}
     nets::Dict{Int, String}
+    net_aliases::Dict{Int, String}
     ground::Int
     routes::Vector{Tuple{Int, Vector{Coordinate}}}
     unlabelled::Set{Int}
@@ -82,16 +83,19 @@ end
 _keyed(values) = Dict(string(name) => value for (name, value) in pairs(values))
 
 """
-    schematic(design; placements=Dict(), labels=Dict(), wires=Wire[], net_markers=Dict(), symbols=Dict(), columns=3)
+    schematic(design; placements=Dict(), labels=Dict(), wires=Wire[], net_markers=Dict(), symbols=Dict(), columns=3, devices=nothing, net_aliases=Dict())
 
 Build a deterministic top-level view of a finished Amber circuit. Placement and
 label overrides are keyed by device or instance path. Unrouted connections are
 shown with matching net labels. `net_markers` maps Amber net names to points
 on their conductors. Ground markers use the earth symbol. Use `symbols` to
-select compatible visual variants by component name.
+select compatible visual variants by component name. Pass `devices` to draw
+only the listed top-level paths. `net_aliases` changes the displayed net
+labels while preserving the original names in `connectivity`.
 """
 function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Dict(),
-                   wires = Wire[], net_markers = Dict(), symbols = Dict(), columns::Integer = 3)
+                   wires = Wire[], net_markers = Dict(), symbols = Dict(), columns::Integer = 3,
+                   devices = nothing, net_aliases = Dict())
     columns > 0 || throw(ArgumentError("columns must be positive"))
     placements, labels = _keyed(placements), _keyed(labels)
     net_markers, symbols = _keyed(net_markers), _keyed(symbols)
@@ -126,13 +130,29 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         symbol = _select_symbol(:subcircuit, get(symbols, name, :subcircuit))
         push!(specs, (; name, kind = :subcircuit, symbol, terminals, pins, label))
     end
+    if devices !== nothing
+        selected = Set(string(device) for device in devices)
+        unknown = setdiff(selected, (spec.name for spec in specs))
+        isempty(unknown) || throw(ArgumentError("unknown device paths: $(join(sort!(collect(unknown)), ", "))"))
+        filter!(spec -> spec.name in selected, specs)
+    end
     isempty(specs) && throw(ArgumentError("the circuit has no components to draw"))
     names = Set(spec.name for spec in specs)
     length(names) == length(specs) || throw(ArgumentError("component names must be unique"))
     for name in union(keys(placements), keys(labels), keys(symbols))
         name in names || throw(ArgumentError("unknown component `$name`"))
     end
-    maxnet = maximum(length, values(nets); init = 0)
+    net_ids = Dict(name => id for (id, name) in nets)
+    aliases = Dict{Int, String}()
+    for (name, alias) in net_aliases
+        id = get(net_ids, string(name), nothing)
+        id === nothing && throw(ArgumentError("unknown net `$name`"))
+        aliases[id] = string(alias)
+    end
+    visible_nets = Set(Int(id) for spec in specs for id in spec.terminals)
+    captions_by_net = [get(aliases, id, nets[id]) for id in visible_nets]
+    allunique(captions_by_net) || throw(ArgumentError("displayed net labels must identify distinct nets"))
+    maxnet = maximum(length, captions_by_net; init = 0)
     captions = [split(get(labels, spec.name, spec.label), '\n') for spec in specs]
     maxlabel = maximum(length, Iterators.flatten(captions))
     maxpins = maximum(spec -> length(spec.pins), specs)
@@ -147,7 +167,7 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
             spec.terminals, spec.pins, placement))
     end
     routes = Tuple{Int, Vector{Coordinate}}[]
-    drawing = Schematic(components, nets, ground, routes, Set{Int}(), Tuple{Int, Coordinate}[])
+    drawing = Schematic(components, nets, aliases, ground, routes, Set{Int}(), Tuple{Int, Coordinate}[])
     links = Dict{Terminal, Vector{Terminal}}()
     for wire in wires
         start, stop = _terminal(drawing, wire.from), _terminal(drawing, wire.to)
