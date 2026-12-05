@@ -1,4 +1,6 @@
 /Amber/Manifest.toml
+/AmberLearning/Manifest.toml
+/AmberLearning/examples/plotting/Manifest.toml
 *.cov
 *.mem
 /coverage/
