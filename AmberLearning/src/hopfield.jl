@@ -1,6 +1,6 @@
 """
 A continuous Hopfield circuit with clamped differential input rails and two
-reciprocally coupled populations of capacitor/diode neurons. Crosspoints model
+or more reciprocally coupled populations of capacitor/diode neurons. Crosspoints model
 the nondestructive read state of programmable two-terminal memristors.
 """
 struct HopfieldCrossbar{C, P}
@@ -22,11 +22,14 @@ end
 const HOPFIELD_BIAS = 0.3
 const HOPFIELD_SWITCH = SmoothSwitch(ron = 1.0, roff = 1.0e12, transition = 0.02)
 
-function _hopfield_cell!(b, nodes, endpoints, names, name, i, j, initial)
-    add!(b, conductance(nodes[i], nodes[j]; value = initial); name)
-    push!(endpoints, (i, j))
-    push!(names, name)
-    return nothing
+function _hopfield_array!(b, nodes, endpoints, names, name, left, right, initial)
+    block = ReciprocalArray(fill(initial, length(left), length(right)))
+    array = instantiate!(b, block; name, left = nodes[left], right = nodes[right])
+    # Keep the original row-major cell order for saved programming vectors.
+    for i in eachindex(left), j in eachindex(right)
+        push!(endpoints, (left[i], right[j]))
+        push!(names, array.names[i, j])
+    end
 end
 
 function _hopfield_probe!(b, g, a, other, sample, cell; centered)
@@ -39,36 +42,41 @@ function _hopfield_probe!(b, g, a, other, sample, cell; centered)
     _hold!(b, g, (square,), (held,), sample, Symbol(:local_memory_, cell))
     positive, negative = centered ? (held, square) : (square, held)
     add!(b, voltage_controlled_voltage_source(positive, negative, readout, g))
-    return nothing
+    return readout
 end
 
 """
     HopfieldCrossbar(inputs, hidden, outputs; beta=0.1, reference_conductance=100e-6,
-                     conductance_range=(1e-6, 500e-6), levels=4096, probes=Int[], centered=false)
+                     conductance_range=(1e-6, 500e-6), levels=4096, probes=Int[], centered=false, accumulate=false)
 
 Build and compile a reciprocal circuit. Each external feature and the fixed
 bias use two opposite-polarity columns. A second crossbar connects the hidden
-and output nodes in both directions. The positive nudge is a switched load of
+and output nodes in both directions. With an integer hidden width, inputs
+also drive the outputs directly, preserving the original Iris topology.
+With a tuple of hidden widths, rails drive only the first hidden layer
+and crossbars connect adjacent populations reciprocally. The positive nudge is a switched load of
 conductance `beta * reference_conductance` to each target DAC. Optional cell
 indices enable analog sample-and-hold probes for local EqProp signals.
 With `centered=true`, a signed transconductance stage applies symmetric
 nudges, and the probes store the positively nudged crosspoint squares.
+With `accumulate=true`, local capacitors integrate over the final quarter
+of the last phase. Their values determine the gradient in `equilibrium_trace`.
 """
 function HopfieldCrossbar(
-        inputs::Int, hidden::Int, outputs::Int;
+        inputs::Int, hidden::Union{Int, Tuple{Vararg{Int}}}, outputs::Int;
         beta = 0.1, reference_conductance = 100.0e-6,
         conductance_range = (1.0e-6, 500.0e-6), levels::Int = 4096,
-        probes = Int[], centered::Bool = false,
+        probes = Int[], centered::Bool = false, accumulate::Bool = false,
     )
-    min(inputs, hidden, outputs) > 0 || throw(ArgumentError("population sizes must be positive"))
+    layered = hidden isa Tuple
+    widths = layered ? hidden : (hidden,)
+    !isempty(widths) && all(>(0), (inputs, widths..., outputs)) ||
+        throw(ArgumentError("population sizes must be positive"))
+    nhidden = sum(widths)
     lo, hi = Float64.(conductance_range)
     isfinite(hi) && 0 < lo < hi || throw(ArgumentError("expected finite positive conductance bounds in increasing order"))
     gref, beta = Float64(reference_conductance), Float64(beta)
-    resistance = inv(beta * gref) - HOPFIELD_SWITCH.ron
-    isfinite(gref) && gref > 0 && isfinite(beta) && beta > 0 &&
-        isfinite(resistance) && resistance > 0 ||
-        throw(ArgumentError("invalid nudging conductance"))
-    !centered || beta < 1 || throw(ArgumentError("centered nudging requires beta < 1 to preserve positive shunt conductance"))
+    port = NudgePort(; beta, reference_conductance = gref, centered)
     levels >= 2 || throw(ArgumentError("at least two memristor levels are required"))
 
     b = CircuitBuilder(:HopfieldCrossbar)
@@ -80,7 +88,7 @@ function HopfieldCrossbar(
         add!(b, voltage_source(node, g; dc = value); name)
     end
 
-    neurons = vcat([Symbol(:hidden_, i) for i in 1:hidden], [Symbol(:output_, i) for i in 1:outputs])
+    neurons = vcat([Symbol(:hidden_, i) for i in 1:nhidden], [Symbol(:output_, i) for i in 1:outputs])
     neuron_nets = [node!(b, name) for name in neurons]
     junction = Amber.JunctionDiode(saturation_current = 1.0e-8)
     for node in neuron_nets
@@ -95,15 +103,29 @@ function HopfieldCrossbar(
     endpoints = Tuple{Int, Int}[]
     names = Symbol[]
     initial = clamp(0.5gref, lo, hi)
-    for i in 1:nrails, j in eachindex(neuron_nets)
-        _hopfield_cell!(b, nodes, endpoints, names, Symbol(:M_input_, i, :_, j), i, nrails + j, initial)
-    end
-    for i in 1:hidden, j in 1:outputs
-        _hopfield_cell!(b, nodes, endpoints, names, Symbol(:M_recurrent_, i, :_, j), nrails + i, nrails + hidden + j, initial)
+    driven = layered ? first(widths) : length(neuron_nets)
+    _hopfield_array!(b, nodes, endpoints, names, :M_input, 1:nrails, nrails .+ (1:driven), initial)
+    offset = nrails
+    for (layer, (left, right)) in enumerate(zip(widths, (Base.tail(widths)..., outputs)))
+        prefix = layered ? Symbol(:M_layer_, layer) : :M_recurrent
+        _hopfield_array!(b, nodes, endpoints, names, prefix, offset .+ (1:left),
+            (offset + left) .+ (1:right), initial)
+        offset += left
     end
 
     selected = unique(Int.(probes))
     all(i -> 1 <= i <= length(names), selected) || throw(ArgumentError("invalid cell probe index"))
+    accumulate && isempty(selected) && throw(ArgumentError("accumulation requires cell probes"))
+    if accumulate
+        gate = node!(b, :integrate_clock)
+        add!(b, voltage_source(gate, g; waveform = Amber.Step(high = 0.0)); name = :IntegrateClock)
+        # Integrate the same gate on a reference capacitor. Its voltage
+        # calibrates the actual integration window on the solver time grid.
+        node_ref = node!(b, :integral_reference)
+        add!(b, Amber.transconductance(gate, g, g, node_ref; gm = 10e-6))
+        add!(b, capacitor(node_ref, g; value = 10e-9))
+        add!(b, conductance(node_ref, g; value = 1e-12))
+    end
     nudge = node!(b, :nudge_clock)
     nudge_waveform = if isempty(selected)
         nothing
@@ -126,16 +148,9 @@ function HopfieldCrossbar(
     target_names = [Symbol(:target_, i) for i in 1:outputs]
     for (i, name) in enumerate(target_names)
         target = node!(b, name)
-        load = node!(b)
-        output = neuron_nets[hidden + i]
+        output = neuron_nets[nhidden + i]
         add!(b, voltage_source(target, g); name)
-        if centered
-            add!(b, analog_multiplier(output, target, control, g, load, g))
-            add!(b, Amber.transconductance(load, g, output, g; gm = beta * gref))
-        else
-            add!(b, Amber.resistor(output, load; value = resistance))
-            add!(b, analog_switch(load, target, control, g; model = HOPFIELD_SWITCH))
-        end
+        instantiate!(b, port; name = Symbol(:nudge_, i), output, target, clock = control, ground = g)
     end
 
     if !isempty(selected)
@@ -144,7 +159,11 @@ function HopfieldCrossbar(
         add!(b, voltage_source(sample, g; dc = 1.0, waveform = sample_waveform); name = :SampleClock)
         for k in selected
             i, j = endpoints[k]
-            _hopfield_probe!(b, g, nodes[i], nodes[j], sample, k; centered)
+            signal = _hopfield_probe!(b, g, nodes[i], nodes[j], sample, k; centered)
+            if accumulate
+                instantiate!(b, LocalAccumulator(); name = Symbol(:integral_, k),
+                    input = signal, clock = gate, ground = g)
+            end
         end
     end
 
@@ -153,12 +172,12 @@ function HopfieldCrossbar(
     ports = (;
         feature = map(name -> handle(name, :dc), feature_nodes[1:(2inputs)]),
         target = map(name -> handle(name, :dc), target_names),
-        nudge = handle(:NudgeClock, :dc),
+        nudge = handle(:NudgeClock, :dc), accumulate,
         negative_nudge = centered ? handle(:NegativeNudgeClock, :dc) : nothing,
         cells = map(name -> handle(name, :value), names),
     )
     network = HopfieldCrossbar(
-        compiled, ports, inputs, neurons[(hidden + 1):end],
+        compiled, ports, inputs, neurons[(nhidden + 1):end],
         vcat(feature_nodes, neurons), endpoints, names, selected, beta, gref, (lo, hi), levels, fill(initial, length(names))
     )
     return program_memristors(network, fill(initial, length(names)))
@@ -283,12 +302,20 @@ function equilibrium_trace(
         nudge = Amber.Step(low = 0.0, high = 1.0, at = phase, rise = rise)
         (2phase, phase / 2, 2network.beta, ("SampleClock.waveform" => sample, "NudgeClock.waveform" => nudge))
     end
+    if network.ports.accumulate
+        window = Amber.Step(low = 0.0, high = 1.0, at = stop - phase / 4, rise = rise)
+        overrides = (overrides..., "IntegrateClock.waveform" => window)
+    end
     trace = Amber.transient(
         cc, 0.0 => stop; adaptive = false, max_step = phase / steps_per_phase, initial, overrides
     )
     signals = [_measure(trace, Symbol(:local_update_, k), length(trace.axis)) for k in network.probes]
     forward_index = searchsortedlast(trace.axis, free_time)
     output = [_measure(trace, port, forward_index) for port in network.output_nodes]
-    gradient = signals ./ scale
-    return (; trace, output, cells = copy(network.probes), signals, gradient)
+    result = (; trace, output, cells = copy(network.probes), signals, gradient = signals ./ scale)
+    network.ports.accumulate || return result
+    reference = _measure(trace, :integral_reference, length(trace.axis))
+    _positive(reference) || error("empty accumulation window")
+    stored = [_measure(trace, Symbol(:integral_, k, :_out), length(trace.axis)) for k in network.probes]
+    return (; result..., stored, reference, gradient = stored ./ (reference * scale))
 end

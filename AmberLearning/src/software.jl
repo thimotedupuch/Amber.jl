@@ -17,16 +17,17 @@ struct DenseCrossbar{A <: Activation} <: LearningBlock
     activation::A
     bias::Bool
     transresistance::Float64
+    path::Symbol
 
     function DenseCrossbar(
             inputs::Integer, outputs::Integer;
             activation::Activation = TanhActivation(), bias::Bool = false,
-            transresistance::Real = 1.0e3
+            transresistance::Real = 1.0e3, path::Symbol = :anonymous
         )
         inputs > 0 && outputs > 0 || throw(ArgumentError("channel counts must be positive"))
         r = Float64(transresistance)
         isfinite(r) && r > 0 || throw(ArgumentError("transresistance must be finite and positive"))
-        return new{typeof(activation)}(inputs, outputs, activation, bias, r)
+        return new{typeof(activation)}(inputs, outputs, activation, bias, r, path)
     end
 end
 
@@ -187,3 +188,6 @@ function compile_batch end
 
 """Compile a software loss and Enzyme gradient with Reactant using representative device arrays."""
 function compile_batch_gradient end
+
+"""Map a supported Lux model and its parameter tree to a block and conductances."""
+function realize end

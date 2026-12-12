@@ -55,6 +55,19 @@ a particular programming mechanism when studying hardware training.
 
 ### Reactant batches
 
+The examples environment includes Reactant, Lux and MLUtils. Run a Lux
+dense layer as an ideal differential crossbar on four fixed-size batches,
+reusing one Reactant compilation. Append `cuda` to the second command for GPU execution.
+
+```sh
+julia --project=AmberLearning/examples -e 'using Pkg; Pkg.instantiate()'
+julia --project=AmberLearning/examples AmberLearning/examples/reactant_batches.jl
+```
+
+Loading Lux enables `block, p = DenseCrossbar(layer, ps)` for `Lux.Dense`
+with `identity` or `tanh` and an optional bias. The standard package tests
+exercise both the Lux mapping and Reactant CPU forward and gradient paths.
+
 Install Reactant in the application environment alongside AmberLearning. For
 example, from the repository root with a fresh environment:
 
@@ -83,6 +96,271 @@ Run `julia --project=<environment> AmberLearning/test/reactant.jl [cpu|cuda]`
 to compare compiled results with the software reference.
 [Reactant automatic differentiation](https://enzymead.github.io/Reactant.jl/stable/tutorials/automatic-differentiation)
 · [Enzyme Julia documentation](https://enzymead.github.io/Enzyme.jl/stable/)
+
+## From a Lux model to an audited circuit
+
+Load Lux in the [examples environment](examples/Project.toml). The optional
+extension accepts nested `Lux.Chain`, additive `Lux.SkipConnection` and
+`Lux.Dense` with `identity` or `tanh`. Unsupported layers report their path.
+
+```julia
+using AmberLearning, Random
+import Lux
+
+model = Lux.Chain(; hidden = Lux.SkipConnection(Lux.Dense(2 => 2, tanh), +),
+    readout = Lux.Dense(2 => 1))
+ps, st = Lux.setup(Xoshiro(41), model)
+block, p = realize(model, ps; floor = 1f-6)
+x = Float32[0.2; -0.3;;]
+@assert forward(block, p, x) ≈ first(Lux.apply(model, x, ps, st))
+circuit = generate_adjoint(block, p, vec(x); target = [0.1])
+@assert audit(circuit).valid
+```
+
+Use the same path to inspect the mapped parameter tree, the audited devices
+and the transient. Repeated anonymous layers require a one-based physical
+index. Bias occupies the final column when enabled.
+
+```julia
+path = "model.hidden.layers"
+info = layer_info(circuit, path)
+cell = info.devices.gplus[1, 2]
+@assert device_origin(circuit, cell).path == Symbol(path)
+pair = layer_parameters(circuit, p, path)
+trial = simulate_adjoint(circuit)
+gradient = layer_parameters(circuit, trial.gradient, path)
+signals = observe_layer(circuit, trial, path)
+```
+
+The signals include forward column voltages, differential preactivations and
+reverse deltas. The parameter selector returns references into the supplied
+tree. Regenerate the circuit after changing conductances.
+
+The layers supported by `realize` are stateless. The mapping creates a new conductance
+tree in traversal order. The audit receipt pairs each entry of
+`layer_paths` with the same index in `conductance_devices`. Updating the tree does not mutate Lux parameters.
+The [depth experiment](examples/adjoint_depth.jl) compares Enzyme,
+electrical gradients and centered differences of the simulated loss.
+A small run from the repository root is
+
+```sh
+julia --project=AmberLearning -e 'include("AmberLearning/examples/adjoint_depth.jl"); depth_sweep(widths=(2,), depths=(1,2), phases=(1e-4,), samples=1, directions=1)'
+```
+
+Pass `solver = (; max_step = 5e-7)` to refine integration. The default
+sweep is much larger. Use `switches` (Ω), `limits` (V) and `csv` to vary
+routing resistance and TIA saturation separately. Pass `levels = 256` for
+a single adjacent-level write on a feasible cell. Each continuous direction and step requires two new circuit
+runs per sample. Writes here are continuous, with a bounded step.
+
+## Stateful simulation and measurement-based calibration
+
+`RCStep(BufferedRC(), dt)` is a LuxCore layer for a single time step.
+It accepts feature × batch matrices and can be inserted directly into
+`Lux.Chain`. Keep the returned state for the next sample. Restore the initial
+state between independent sequences. This reduced model uses fixed component
+values. Use `compile_rc_batch` for full trajectories with device variation.
+
+`calibration_step!(program!, measure, rng, levels, lower, upper)` runs a
+bounded SPSA update using only two scalar costs. The programmer receives
+a phase and a tuple of levels. The measurement callback reads the current
+device on the same stimulus for both probes. Set `cost` for structured
+observations, pass the next `step` and returned `levels` to continue, or use
+`method = :random` for a matched baseline. A successful step issues four
+commands including restoration and commit. Pass `readback` to extract measured levels from a programming receipt.
+SPSA uses their actual separation and rejects coincident probes. The result
+distinguishes the proposed `requested` levels from the committed `levels`.
+
+For a Hopfield array, use
+`calibration_step!(device, writer, measure, rng, levels; cells, perturbation, gain)`.
+Here `device = Ref(network)`, `writer` is a `PulseWriter`, and `measure()`
+acquires the objective on the current `device[]`. Supply the initial readings
+and perturbation in siemens, with levels ordered like the selected cell
+indices. Unselected cells receive no read or write commands. The receipt
+reports pulse and read counts, including the restoration command. Verification
+uses rounded, potentially noisy readings. A failed command aborts the update.
+Inspect the array before retrying because restoration can also exhaust its
+pulse budget.
+
+`compile_spike_order` retains the paths of both instantiated neurons.
+`spike_overrides(detector, levels)` converts four conductances in siemens
+into overrides accepted by `spike_order_trial`.
+
+## Circuit blocks and experiments
+
+Use `ports(block)` to inspect connections and `instantiate!(builder, block;
+name, ...)` to allocate independent components. The same stamps implement
+the audited adjoint and the standalone readout blocks. See the [loaded
+circuit test](test/readout.jl) for a complete wiring example.
+
+| Block | Connections besides ground | Electrical behavior |
+| --- | --- | --- |
+| `Transimpedance(R)` | `input` | Zero-volt clamp, output in V for input current × R in Ω |
+| `SampleHold()` | `input`, `clock` | 10 nF storage, 100 Ω on resistance, buffered output |
+| `AnalogSum()` | `left`, `right` | Series source, left input carries the load current |
+| `QuadratureOscillator()` | `unity` (1 V), initial `phase` in radians | Exposes x and y capacitor nodes |
+| `ReciprocalCoupler(g)` | `left`, `right` quadrature pairs | Bidirectional, signed g in S, ideal transformer for negative g |
+| `PhaseReadout()` | `signal`, `reference` quadrature pairs | Dot product scaled by both amplitudes, no normalization |
+
+Run these experiments from the repository root.
+
+```sh
+julia --project=AmberLearning/examples AmberLearning/examples/rc_batch.jl
+julia --project=AmberLearning AmberLearning/examples/spike_training.jl
+julia --project=AmberLearning AmberLearning/examples/spike_assignment.jl
+julia --project=AmberLearning AmberLearning/examples/spike_sweep.jl
+julia --project=AmberLearning AmberLearning/examples/profile_trials.jl
+julia --project=AmberLearning AmberLearning/examples/hopfield_iris.jl --pulsed 1
+julia --project=AmberLearning AmberLearning/examples/phase_pair.jl
+julia --project=AmberLearning AmberLearning/examples/temporal_memory.jl
+```
+
+- **Reactant trajectories.** `compile_rc_batch(block, dt, x, scales)` compiles
+  a backward Euler simulation of a discharged `BufferedRC`. Rows of `x` are
+  stimuli sampled at step ends. Positive `scales` multiply the nominal RC
+  constant. The returned callable takes device arrays of the same shapes and
+  types and returns volts indexed by stimulus, component variation and time.
+  The time loop is sequential. This reduced model assumes ideal buffers.
+  The example reports transfers, compilation and execution separately.
+- **Spike calibration.** SPSA tunes four synaptic conductances from simulated
+  membrane peaks. Compare against hand tuning, frozen weights and random
+  search on paired AB/BA trials with unseen gaps and component draws.
+  Scores distinguish peak order from spike decisions. Counts are attempted
+  writes to ideal cells. The direction-selective wiring is fixed.
+  The separate assignment experiment connects both neurons to the same
+  two direct and two delayed paths. Paired perturbations select conductance
+  contrasts using supervised peak margins, with a fixed total per path type.
+  The output labels are randomly assigned. Tests reverse the assignment.
+  The sweep repeats three training steps with and without a 40 mV penalty
+  per invalid decision, over seeds 41–43, exporting CSV. The profiling
+  example measures construction, compilation, programming, solving, readout
+  and CSV encoding separately. Its first iteration includes Julia compilation.
+- **Pulse programming.** `write_verify(PulseWriter(), network, targets)`
+  returns a new Hopfield network and per-cell counts, signed normalized
+  durations, clipping flags and convergence. The default writer assumes
+  ideal readback, retention and selectable fractional pulse widths. It
+  models neither switching physics nor energy. Iris starts with ideal
+  programming and reports subsequent training writes separately.
+- **Phase and temporal memory.** The pair experiment measures analog
+  correlation under signed coupling. The memory experiment fits ridge
+  readouts on independent training streams and tests delayed bit recovery
+  on unseen streams. The parity task predicts XOR of the current and delayed
+  bits, using a fixed 0.3 offset before each nonlinear limiter to break odd
+  symmetry. All readouts include an intercept. Compare an instantaneous baseline, a linear RC
+  cascade and two six-state nonlinear reduced models with equal total RC
+  time constants. Only the readout is trained.
+
+## Learning inside one transient
+
+```sh
+julia --project=AmberLearning AmberLearning/examples/local_learning.jl
+```
+
+[The two-cell example](examples/local_learning.jl) drives a single output
+from opposite 0.4 V rails. Two sample-and-hold blocks per cell store the
+squared terminal drop before and during the nudge. A gated transconductor
+integrates the free value minus the nudged value onto the cell's state
+capacitor. Its voltage directly controls a smooth 5–35 kΩ resistor.
+During writing, the two samples are held, so the evolving resistance
+does not alter the correction until the next trial. The host generates
+clocks and a fixed target, then measures the trace after six cycles.
+No correction matrix is read or programmed between cycles.
+
+This is a volatile behavioral model with ideal multipliers, sources and
+buffers. A shunt discharges each state capacitor over time. The exercise
+tests tracking of one fixed target and its opposite polarity. It does
+not measure generalization, nonvolatile retention or total system energy.
+
+## Layered equilibrium propagation and local measurements
+
+```julia
+using AmberLearning
+
+net = HopfieldCrossbar(1, (2, 2), 1; beta = 0.03, centered = true,
+    probes = 1:14, accumulate = true)
+result = acquire(GradientReadout(); diagnostics = true) do
+    equilibrium_trace(net, [0.35], [0.14]; initial = :discharged)
+end
+obs = result.observation
+request = net.conductances .- net.reference_conductance .* obs.gradient
+receipt = write_verify(PulseWriter(), net, request)
+```
+
+A tuple of widths selects a strictly layered graph with reciprocal connections
+between neighbors. An integer preserves the original extra input-to-output
+connections. Each conductance contributes `g*(vi-vj)^2/2` to the energy.
+Positive shunts and monotone diodes keep the free-node Hessian positive
+even in the negative phase when `beta < 1`. The bound assumes the ideal
+reciprocal model. [The deep EP experiment](examples/deep_equilibrium.jl)
+compares both estimators with centered finite differences of the free loss,
+holding total duration and integration step count equal. The
+[reference CSV](examples/results/deep_equilibrium.csv) records three seeds,
+two nudge strengths, two durations and two measurement noise levels.
+Errors are relative L2 norms within each group of connections.
+
+With `accumulate=true`, one gated transconductor and capacitor per probe
+integrate its local signal over the last quarter of the last phase. A
+reference capacitor integrates the clock for calibration. The stored signals
+are available in `result.diagnostics.stored`. Julia still reads the updates
+and programs the cells. The capacitors start afresh on each trial.
+
+The shared `acquire` wrapper hides the raw trial by default. Pass only
+`result.observation` to the learning rule. `GradientReadout()` copies the
+output and gradient. `SpikeReadout(stop)` reads membrane peaks through
+`stop` seconds and the full-trial spike decision. Custom instruments extend
+`AmberLearning.measure(readout, trial)`.
+
+### Nonideal programming
+
+`PulseWriter(read_noise = 1, write_noise = 0.15)` models one level RMS
+read noise and 15% fractional pulse scatter. Pass fixed per-cell `gains`
+to `write_verify` to model fabrication mismatch. Reuse an explicit Julia RNG
+for reproducible trials. A Boolean `selected` mask leaves inactive cells
+untouched, with missing readback. `verified` reflects the last measured
+level. `converged` is a simulator diagnostic for the true cell state.
+Iris uses the measured levels for subsequent requests. The `--noisy`
+preset also draws fixed gains uniformly from 0.9 to 1.1.
+
+```sh
+julia --project=AmberLearning AmberLearning/examples/hopfield_iris.jl --noisy 1
+julia --project=AmberLearning AmberLearning/examples/hopfield_iris.jl --accumulate --pulsed 1
+julia --project=AmberLearning AmberLearning/examples/deep_equilibrium.jl
+```
+
+### Block composition and electrical limits
+
+A `CoincidenceNeuron` consists of two `ProgrammableSynapse` instances, a
+`LeakyIntegrator` and a `ThresholdReset`. Its returned `parameters` contain
+the two Amber programming paths. Use `parameter_specs(block)` for the
+declared programmable values and units. `ReciprocalArray(G)` connects
+each left and right terminal pair using `G[i,j]` siemens. `NudgePort`
+implements the switched or signed output load. `LocalAccumulator` stores a
+gated voltage integral.
+
+```julia
+check_drive(BufferedRC(), LoadedRC(); swing = (0., 1.), accepted = (0., 1.),
+    max_current = 3e-6)
+```
+
+This optional DC check uses declared ranges, a grounded load reference
+and the known load models. It cannot certify dynamic drive or settling.
+`LoadedRC` uses two passive sections and a resistive load. Its Reactant
+model solves the coupled two-node equations at each step. The variation
+axis scales both capacitances, and the voltage source is ideal.
+
+### Further experiments
+
+```sh
+julia --project=AmberLearning/examples AmberLearning/examples/loaded_rc.jl
+julia --project=AmberLearning AmberLearning/examples/signal_codes.jl
+julia --project=AmberLearning AmberLearning/examples/phase_learning.jl
+```
+
+The signal experiments compare a four-resonator bank against a DFT with
+the same acquisition time, and inject equal charge with one or four pulses.
+Julia computes the RMS envelopes. Phase learning fits a ridge readout on
+measured phase cosines and adjusts a reciprocal coupling by two-sided
+perturbations. Test cues have unseen phase errors.
 
 ## In-circuit pullback
 
@@ -278,6 +556,80 @@ Regenerate with the plotting environment described above:
 julia --project=AmberLearning/examples/plotting AmberLearning/examples/plotting/oscillatory_digits_figure.jl
 ```
 
+## Reusable temporal blocks
+
+Use a delay directly in the detector or insert it into an Amber circuit.
+This changes only the path from A to the AB neuron.
+
+```julia
+using AmberLearning
+import Amber
+
+delay = BufferedRC(stages = 2, resistance = 80e3, capacitance = 5e-9)
+detector = spike_order_circuit(delay_a = delay)
+
+b = Amber.CircuitBuilder(:OnePath)
+g = Amber.ground!(b)
+x = Amber.node!(b, :x)
+Amber.add!(b, Amber.voltage_source(x, g; dc = 0.1); name = :Source)
+path = instantiate!(b, delay; name = :delay, input = x, ground = g)
+Amber.add!(b, Amber.resistor(path.output, g; value = 10e3); name = :Load)
+design = Amber.finish(b)
+```
+
+Each call creates independent components. Choose a unique symbolic name
+per instance. The built-in blocks register the output voltage under this
+name for `Amber.observation(result, name)`. Use the returned Amber node
+handles for wiring. `ports(block)` describes the required connections and
+signal outputs.
+
+| Block | Inputs | References | Returned nodes |
+| --- | --- | --- | --- |
+| `BufferedRC` | `input` | `ground` | `output` |
+| `CoincidenceNeuron` | `direct`, `delayed` | `ground`, `threshold`, `supply` | `output` and probes `membrane`, `trigger`, `hold` |
+
+Each RC stage has time constant R × C (Ω, F) and an ideal unity buffer.
+The neuron uses positive conductances in siemens. The detector supplies a
+0.19 V threshold and a 1 V reset supply by default. Its comparators are
+behavioral models with a 1 V high level. Port checks cover names and roles.
+The caller is responsible for voltage ranges, loading and reference levels.
+
+To provide your own delay, extend `AmberLearning.ports` and
+`AmberLearning.instantiate!` as in [the passive delay example](examples/passive_delay.jl).
+It replaces only A's delay with an unbuffered RC stage and measures the
+membrane peak under synaptic load.
+
+```sh
+julia --project=AmberLearning AmberLearning/examples/passive_delay.jl
+```
+
+## Analog spike-order detector
+
+The [spike-order example](examples/spike_order.jl) presents one pulse to A
+and one pulse to B. The two nominal experiments swap their order while
+keeping their amplitudes and absolute arrival times identical. The AB neuron
+sums delayed A and direct B. The BA neuron sums delayed B and direct A. Each
+delay uses two buffered RC stages. The synapses are conductances, and each
+membrane uses a capacitor and a leak conductance.
+
+A smooth comparator at the membrane threshold controls a switch that charges
+a hold capacitor. The hold voltage generates the output spike and activates
+a separate reset switch on the membrane. The hold capacitor discharges
+through a resistor, setting the finite duration of the reset. Julia applies
+input pulses, measures output edges and reports the decision from the
+transient. Conductances are hand-set for this circuit example.
+
+```sh
+julia --project=AmberLearning AmberLearning/examples/spike_order.jl
+julia --threads=auto --project=AmberLearning/examples/plotting AmberLearning/examples/plotting/spike_order_figures.jl
+```
+
+The [waveforms and timing sweep](examples/figures/spike_order.png) compare
+the two orders and sample five relative-time offsets at each nominal gap.
+The timing sweep uses deterministic offsets. It estimates the response on
+that grid. The [AmberSchematics drawing](examples/figures/schema_spike_order.png)
+shows the delayed path, membrane and reset for the AB direction.
+
 ## Circuit schematics
 
 The [centered Equilibrium Propagation schematic](examples/figures/schema_equilibrium_propagation.png)
@@ -311,5 +663,5 @@ blocks, need their own derivative realizations and routing rules at the
 desired level. Rules for feed-forward MLPs and residual blocks are available
 through `generate_adjoint`. The continuous Hopfield circuit uses its reciprocal
 equilibria for learning. Convolutions, detailed memristor switching, deep
-equilibrium models and spiking networks
+equilibrium models and learning rules for spiking circuits
 remain separate research directions.

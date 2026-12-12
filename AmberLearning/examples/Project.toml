@@ -1,0 +1,20 @@
+[deps]
+Amber = "2c7a1e4c-6de2-4e12-9714-7d38608cb52a"
+AmberLearning = "c08366a9-ca28-4746-ad63-53d70c605efd"
+Lux = "b2108857-7c20-44ae-9111-449ecde12c47"
+MLUtils = "f1d291b0-491e-4a28-83b9-f70985020b54"
+Optimisers = "3bd65402-5787-11e9-1adc-39752487f4e2"
+Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
+
+[sources]
+Amber = {path = "../../Amber"}
+AmberLearning = {path = ".."}
+
+[compat]
+Amber = "0.1"
+AmberLearning = "0.1"
+Lux = "1"
+MLUtils = "0.4"
+Optimisers = "0.4"
+Reactant = "0.2"
+julia = "1.11"

@@ -61,6 +61,14 @@ end
     measured = simulate_adjoint(generated)
     y = only(forward(model, p, reshape(x, :, 1)))
     delta = only(seed) * (1 - y^2)
+    @test_throws ArgumentError layer_info(mismatched, 1)
+    @test_throws ArgumentError observe_layer(changed, measured, 1)
+    info = layer_info(generated, :anonymous)
+    @test device_origin(generated, info.devices.gplus[1, 3]).parameter === :bias
+    signals = observe_layer(generated, measured, 1)
+    @test signals.inputs ≈ [x; 1] rtol = 1e-3
+    @test signals.preactivation ≈ [atanh(y)] rtol = 1e-3
+    @test signals.delta ≈ [delta] rtol = 1e-3
     @test measured.output ≈ [y] rtol = 1.0e-3
     @test measured.input_cotangent ≈ delta .* [0.2, -0.3] rtol = 1.0e-3
     @test measured.gradient.gplus ≈ 1000delta .* [x[1] x[2] 1] rtol = 1.0e-3
@@ -101,3 +109,27 @@ end
 include("hopfield.jl")
 
 include("oscillatory.jl")
+
+include("spiking.jl")
+
+include("lux.jl")
+include("reactant.jl")
+include("readout.jl")
+include("programming.jl")
+include("adjoint_depth.jl")
+include("spike_training.jl")
+include("rc_batch.jl")
+include("temporal_memory.jl")
+include("phase.jl")
+include("acquisition.jl")
+include("signal_codes.jl")
+include("loaded_rc.jl")
+include("deep_equilibrium.jl")
+include("accumulator.jl")
+include("block_components.jl")
+include("phase_learning.jl")
+include("spike_assignment.jl")
+include("local_learning.jl")
+include("calibration.jl")
+include("rc_step.jl")
+include("navigation.jl")

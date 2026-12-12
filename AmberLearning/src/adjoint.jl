@@ -2,18 +2,6 @@ using Amber: CircuitBuilder, node, node!, ground!, add!, finish, instance!, @sub
 using Amber: voltage_source, voltage_controlled_voltage_source, current_controlled_voltage_source
 using Amber: conductance, capacitor, analog_multiplier, voltage_limiter, analog_switch, SmoothSwitch
 
-const ROUTING_SWITCH = SmoothSwitch(ron = 0.1, roff = 1.0e9, transition = 0.02)
-
-@subcircuit LearningSampleHold(input, output, clock, reference) begin
-    memory = node()
-    Sampler = analog_switch(
-        input, memory, clock, reference;
-        model = SmoothSwitch(ron = 100.0, roff = 1.0e12, transition = 0.02)
-    )
-    Hold = capacitor(memory, reference; value = 10.0e-9)
-    Buffer = voltage_controlled_voltage_source(memory, reference, output, reference)
-end
-
 """
 A generated Amber circuit plus its control interface, parameter paths, readout
 schedule, and a digest binding the netlist to its readout metadata. Use [`audit`](@ref) to inspect its manifest.
@@ -32,8 +20,8 @@ end
 _nodes!(b, name, count) = [node!(b, Symbol(name, :_, i)) for i in 1:count]
 _device_name(layer, name, indices...) = Symbol(:layer_, layer, :_, name, (Symbol(:_, i) for i in indices)...)
 
-function _route!(b, g, a, dest, clock)
-    return add!(b, analog_switch(a, dest, clock, g; model = ROUTING_SWITCH))
+function _route!(b, g, a, dest, clock, model)
+    return add!(b, analog_switch(a, dest, clock, g; model))
 end
 
 function _gain!(b, g, input, output; gain = 1.0)
@@ -42,7 +30,7 @@ end
 
 function _hold!(b, g, signal, held, clock, prefix)
     for (i, (input, output)) in enumerate(zip(signal, held))
-        instance!(b, LearningSampleHold(input, output, clock, g); instance_name = Symbol(prefix, :_, i))
+        _stamp!(b, SampleHold(), input, output, clock, g, Symbol(prefix, :_, i))
     end
     return nothing
 end
@@ -69,18 +57,19 @@ function _crossbar!(b, g, block, p, layer, ports, clocks, reference)
     # connects to a row during forward evaluation and to a column during reverse.
     for i in eachindex(readouts)
         sense = node!(b)
-        probe = add!(b, voltage_source(sense, g); name = _device_name(layer, :zero_reference, i))
-        add!(
-            b, current_controlled_voltage_source(probe, readouts[i], g; transresistance = block.transresistance);
-            name = _device_name(layer, :tia, i)
-        )
-        i <= length(rows) && _route!(b, g, rows[i], sense, clocks.forward)
-        i <= length(columns) && _route!(b, g, columns[i], sense, clocks.reverse)
+        raw = isfinite(clocks.limit) ? node!(b) : readouts[i]
+        _stamp!(b, Transimpedance(block.transresistance), sense, raw, g,
+            _device_name(layer, :zero_reference, i), _device_name(layer, :tia, i))
+        if isfinite(clocks.limit)
+            add!(b, voltage_limiter(raw, g, readouts[i], g; low = -clocks.limit, high = clocks.limit))
+        end
+        i <= length(rows) && _route!(b, g, rows[i], sense, clocks.forward, clocks.routing)
+        i <= length(columns) && _route!(b, g, columns[i], sense, clocks.reverse, clocks.routing)
     end
 
     for j in eachindex(columns)
         drive = j <= block.inputs ? ports.inputs[j] : reference
-        _route!(b, g, drive, columns[j], clocks.forward)
+        _route!(b, g, drive, columns[j], clocks.forward, clocks.routing)
         j <= block.inputs && _gain!(b, g, readouts[j], ports.input_cotangents[j])
     end
 
@@ -95,8 +84,8 @@ function _crossbar!(b, g, block, p, layer, ports, clocks, reference)
 
         inverted = node!(b)
         _gain!(b, g, deltas[i], inverted; gain = -1.0)
-        _route!(b, g, deltas[i], rows[positive], clocks.reverse)
-        _route!(b, g, inverted, rows[negative], clocks.reverse)
+        _route!(b, g, deltas[i], rows[positive], clocks.reverse, clocks.routing)
+        _route!(b, g, inverted, rows[negative], clocks.reverse, clocks.routing)
 
         for j in eachindex(columns)
             add!(
@@ -142,7 +131,7 @@ _has_bias(block::Residual) = _has_bias(block.block)
 
 function _wire!(b, g, block::DenseCrossbar, p, ports, control, shapes)
     layer = length(shapes) + 1
-    push!(shapes, (; rows = block.outputs, columns = _columns(block)))
+    push!(shapes, (; rows = block.outputs, columns = _columns(block), path = block.path, bias = block.bias))
     _hold!(b, g, ports.outputs, ports.held_outputs, control.sample, _device_name(layer, :sample_output))
     _crossbar!(b, g, block, p, layer, ports, control, control.bias)
     return layer
@@ -168,7 +157,7 @@ end
 
 function _sum!(b, g, a, other, output)
     for (x, y, z) in zip(a, other, output)
-        add!(b, voltage_controlled_voltage_source(y, g, z, x))
+        _stamp!(b, AnalogSum(), x, y, z, g)
     end
     return nothing
 end
@@ -196,10 +185,14 @@ Generate one two-phase circuit for a single sample. External controls supply
 the inputs and either an output cotangent or a target. With a target, a
 controlled source computes the output error from the held output voltage.
 Times, voltages and conductances are supplied as real numbers in SI units.
+`switch_resistance` is the routing on-resistance in ohms (default 0.1).
+A finite `amplifier_limit` in volts adds symmetric tanh saturation to each
+TIA during both phases. The readout rule does not compensate for saturation.
 """
 function generate_adjoint(
         block::LearningBlock, parameters, inputs::AbstractVector;
-        cotangent = nothing, target = nothing, phase_duration::Real = 1.0e-4
+        cotangent = nothing, target = nothing, phase_duration::Real = 1.0e-4,
+        switch_resistance::Real = 0.1, amplifier_limit::Real = Inf,
     )
     (cotangent === nothing) != (target === nothing) ||
         throw(ArgumentError("provide exactly one of cotangent or target"))
@@ -210,6 +203,10 @@ function generate_adjoint(
     all(x -> x isa Real && isfinite(Float64(x)), inputs) &&
         all(x -> x isa Real && isfinite(Float64(x)), reference_data) ||
         throw(ArgumentError("external data must be finite real voltages"))
+    ron, limit = Float64(switch_resistance), Float64(amplifier_limit)
+    0 < ron < 1e9 || throw(ArgumentError("switch resistance must be between 0 and 1 GΩ"))
+    limit > 0 || throw(ArgumentError("amplifier limit must be positive"))
+    routing = SmoothSwitch(; ron, roff = 1e9, transition = 0.02)
     phase = Float64(phase_duration)
     isfinite(4phase) && phase > 0 && phase / 100 > 0 ||
         throw(ArgumentError("phase duration must be finite and positive"))
@@ -235,7 +232,7 @@ function generate_adjoint(
     )
     reference = _has_bias(block) ?
         _control!(b, controls, g, :bias_reference, :fixed_reference; dc = 1.0) : g
-    control = (; forward = forward_clock, reverse = reverse_clock, sample = sample_clock, bias = reference)
+    control = (; forward = forward_clock, reverse = reverse_clock, sample = sample_clock, bias = reference, routing, limit)
 
     external_inputs = [
         _control!(b, controls, g, Symbol(:input_, i), :input; dc = Float64(x))
@@ -253,7 +250,7 @@ function generate_adjoint(
     loss_seed = target === nothing ? external_seed : _nodes!(b, :loss_cotangent, length(target))
     outputs = _nodes!(b, :output, length(reference_data))
     held_outputs = _nodes!(b, :held_output, length(reference_data))
-    shapes = NamedTuple{(:rows, :columns), Tuple{Int, Int}}[]
+    shapes = NamedTuple{(:rows, :columns, :path, :bias), Tuple{Int, Int, Symbol, Bool}}[]
     ports = (;
         inputs = external_inputs, held_inputs, input_cotangents, outputs,
         held_outputs, output_cotangents = loss_seed,
@@ -344,6 +341,7 @@ function audit(circuit::AdjointCircuit)
     return (;
         valid, netlist_sha256 = digest, manifest_sha256 = manifest_digest, controls = circuit.controls,
         zero_references = internal, conductance_devices = parameters,
+        layer_paths = map(layer -> layer.path, circuit.layers),
     )
 end
 
@@ -356,11 +354,12 @@ _measure(trace, node, i) = Amber.ustrip(Amber.V, Amber.voltage(trace, node)[i])
 Run the audited Amber transient and read the forward output, input cotangent,
 and physical conductance gradients with the same tree structure as the parameters.
 """
-function simulate_adjoint(circuit::AdjointCircuit)
+function simulate_adjoint(circuit::AdjointCircuit; max_step::Real = circuit.phase_duration / 100)
+    _positive(max_step) || throw(ArgumentError("max_step must be finite and positive"))
     receipt = audit(circuit)
     receipt.valid || throw(ArgumentError("generated circuit failed its netlist audit"))
     phase = circuit.phase_duration
-    trace = Amber.transient(circuit.design, 0.0 => 4phase; adaptive = false, max_step = phase / 100)
+    trace = Amber.transient(circuit.design, 0.0 => 4phase; adaptive = false, max_step)
     forward_readout = searchsortedlast(trace.axis, phase)
     output = [_measure(trace, node, forward_readout) for node in circuit.output_nodes]
     last_time = length(trace.axis)
