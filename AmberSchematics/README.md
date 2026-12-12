@@ -47,9 +47,36 @@ Use a newline in a component label to set its reference above its value, for exa
 
 The [complete low-pass example](examples/low_pass.jl) also routes the ground return and uses `net_markers` to place signal labels and a ground symbol on their conductors. Ground symbols require clearance from component bodies and conductors on other nets.
 
-Routes must use horizontal and vertical segments. The package rejects routes between distinct Amber nets and detects touching or crossing conductors on distinct nets. A completely wired signal net can be read from its wires. Partially routed nets retain their Amber names at the terminal stubs. Ground retains its stub labels unless it is fully routed and has a ground marker. Layout changes have no effect on electrical behavior. The renderer measures text and adjusts external labels to clear symbols, wires, and other labels. Multiline captions move as a group. In dense custom layouts, review the resulting label positions before publishing.
+Routes must use horizontal and vertical segments. The package rejects routes between distinct Amber nets and detects touching or crossing conductors on distinct nets by default. A completely wired signal net can be read from its wires. Partially routed nets show one caption per connected group unless a marker identifies it. Unmarked ground groups retain a caption. Layout changes have no effect on electrical behavior. The renderer measures text and adjusts external labels to clear symbols, wires, and other labels. Multiline captions move as a group. In dense custom layouts, review the resulting label positions before publishing.
 
-The diagram represents the top-level design before solver compilation. Amber may already have expanded device packages or catalog components into primitives during circuit construction, and those primitives can appear in the diagram. Subcircuit instances appear as blocks with named ports. Sixteen Amber primitive kinds have dedicated symbols, with visual variants for common drawing conventions and device markings. Other primitives appear as blocks with their kind and terminal indices. Layout is a grid by default. Automatic wire routing, subcircuit expansion views, and automatic value labels are outside this release.
+The diagram represents the top-level design before solver compilation. Amber may already have expanded device packages or catalog components into primitives during circuit construction, and those primitives can appear in the diagram. Subcircuit instances appear as blocks with named ports. Sixteen Amber primitive kinds have dedicated symbols, with visual variants for common drawing conventions and device markings. Other primitives appear as blocks with their kind and terminal indices. Layout is a grid by default.
+
+## Automatic layout and diagnostics
+
+```julia
+drawing = schematic(design; layout = :flow, autoroute = true, show_values = true)
+issues = layout_report(drawing)
+isempty(issues) && save_schematic("filter.svg", drawing; check_layout = true)
+```
+
+Flow layout follows connectivity from sources and input ports, placing grounded
+branches vertically. Explicit placements take priority. Routing tries short
+orthogonal paths with up to two bends after applying manual wires. It leaves
+net labels where a connection cannot be completed and adds ground symbols
+to clear downward-facing terminals. Review dense or feedback-heavy circuits
+and adjust selected placements and wires as needed.
+
+Automatic values use up to four significant digits and SI prefixes for
+supported passives and sources. Explicit labels take priority. To inspect
+the woofer in the crossover example, use
+`detail = schematic(SpeakerCrossover(); instance = :XW, show_values = true, layout = :flow, autoroute = true)`.
+Use `schematic_ports(detail)` to read the port names and parent nets, and
+qualified names such as `"XW.Re"` for overrides.
+
+To diagnose a draft with overlapping components, pass `check_wiring = false`
+to `schematic`. Each entry from `layout_report` has a `kind`, an `at` coordinate
+in drawing units and a `message`. Electrical endpoint and orthogonality checks
+still apply. Use `check_layout = true` when exporting to reject conflicts.
 
 ## What the Schemdraw reference informed
 
@@ -79,7 +106,7 @@ drawing = schematic(design; symbols = Dict(
 | Capacitor | `:polarized_capacitor`, `:variable_capacitor` |
 | Diode | `:zener`, `:schottky`, `:led`, `:photodiode` |
 | Voltage source | `:sine_source` |
-| NMOS or PMOS | `:mos_body_tied`, `:mos_logic` |
+| NMOS or PMOS | `:mos_body_tied`, `:mos_logic`, `:mos_analog` |
 
 The first terminal of a polarized capacitor carries the positive mark.
 Variants change the drawing only. Use the corresponding Amber model to
@@ -89,7 +116,7 @@ individually.
 
 MOSFETs default to the four-terminal symbol with a visible bulk terminal.
 Use `:mos_body_tied` to show the tie inside the symbol, or `:mos_logic` to
-use three visible terminals and a bubble on the PMOS gate. Both compact
+use three visible terminals and a bubble on the PMOS gate. Use `:mos_analog` for a continuous channel with a source arrow pointing toward the channel on PMOS devices and away on NMOS devices. All three compact
 styles require Amber's source and bulk to share a net. The bulk retains its
 original terminal index in `connectivity` and shares the source's anchor.
 
@@ -109,6 +136,28 @@ To document a dense design, pass `devices` with the top-level paths to
 display. `net_aliases` provides shorter captions for the displayed nets.
 `connectivity` and wire validation still use the original Amber net
 identities.
+
+## Differential circuits
+
+Use `Placement(x, y; mirror = true)` to reflect a symbol and its anchors
+left to right before rotation. Text stays readable. Set `subscripts = true`
+to typeset trailing digits in generated component references as indices.
+Explicit labels and Amber identifiers retain their original spelling.
+
+Set `bridges = true` to draw an insulated arc where two perpendicular
+manual routes cross with enough clearance. The horizontal wire passes
+over the vertical wire. Endpoints, T contacts and collinear overlaps on
+different nets remain errors. Junction dots denote connected branches.
+
+The [StrongARM example](examples/strongarm.jl) exports two views of a
+single 22-transistor design. A− and A+ connect the folded-cascode stage
+to the clocked latch. The source and bulk of each MOSFET are tied in
+this illustrative model. Bias voltages are external and the example
+demonstrates drawing only.
+
+```sh
+julia --project=AmberSchematics AmberSchematics/examples/strongarm.jl figures
+```
 
 ## More examples
 

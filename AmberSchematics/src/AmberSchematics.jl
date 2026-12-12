@@ -3,12 +3,13 @@ module AmberSchematics
 import Amber
 import CairoMakie as CM
 
-export schematic, connectivity, anchor, Placement, Wire, figure, save_schematic
+export schematic, connectivity, schematic_ports, anchor, Placement, Wire, figure, save_schematic
+export layout_report, LayoutIssue
 
 const Coordinate = NTuple{2, Float64}
 const Terminal = Tuple{String, Int}
 const MOSFETS = (:nmos, :pmos)
-const MOS_VARIANTS = (:mos_body_tied, :mos_logic)
+const MOS_VARIANTS = (:mos_body_tied, :mos_logic, :mos_analog)
 const DIODE_VARIANTS = (:zener, :schottky, :led, :photodiode)
 const CAPACITOR_VARIANTS = (:polarized_capacitor, :variable_capacitor)
 const RESISTOR_VARIANTS = (:iec_resistor, :variable_resistor)
@@ -42,10 +43,11 @@ end
 struct Placement
     center::Coordinate
     rotation::Int
-    function Placement(x::Real, y::Real; rotation::Integer = 0)
+    mirror::Bool
+    function Placement(x::Real, y::Real; rotation::Integer = 0, mirror::Bool = false)
         all(isfinite, (Float64(x), Float64(y))) || throw(ArgumentError("placement must be finite"))
         rotation % 90 == 0 || throw(ArgumentError("rotation must be a multiple of 90 degrees"))
-        return new((x, y), mod(rotation, 360))
+        return new((x, y), mod(rotation, 360), mirror)
     end
 end
 
@@ -76,14 +78,18 @@ struct Schematic
     net_aliases::Dict{Int, String}
     ground::Int
     routes::Vector{Tuple{Int, Vector{Coordinate}}}
-    unlabelled::Set{Int}
+    unlabelled::Set{Terminal}
+    bridges::Vector{Coordinate}
     markers::Vector{Tuple{Int, Coordinate}}
+    ports::Vector{NamedTuple{(:pin, :net, :ground), Tuple{String, String, Bool}}}
 end
+
+include("design.jl")
 
 _keyed(values) = Dict(string(name) => value for (name, value) in pairs(values))
 
 """
-    schematic(design; placements=Dict(), labels=Dict(), wires=Wire[], net_markers=Dict(), symbols=Dict(), columns=3, devices=nothing, net_aliases=Dict())
+    schematic(design; layout=:grid, autoroute=false, show_values=false, instance=nothing, ...)
 
 Build a deterministic top-level view of a finished Amber circuit. Placement and
 label overrides are keyed by device or instance path. Unrouted connections are
@@ -91,22 +97,30 @@ shown with matching net labels. `net_markers` maps Amber net names to points
 on their conductors. Ground markers use the earth symbol. Use `symbols` to
 select compatible visual variants by component name. Pass `devices` to draw
 only the listed top-level paths. `net_aliases` changes the displayed net
-labels while preserving the original names in `connectivity`.
+labels while preserving the original names in `connectivity`. Set `instance`
+to a path for a detail view. Set `show_values=true` to print supported device
+values in SI units. `layout=:flow` arranges devices by signal connectivity.
+`autoroute=true` adds short orthogonal routes after manual wires.
+Set `check_wiring=false` to build a draft for `layout_report` even if it has
+geometric conflicts.
 """
 function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Dict(),
                    wires = Wire[], net_markers = Dict(), symbols = Dict(), columns::Integer = 3,
-                   devices = nothing, net_aliases = Dict())
+                   devices = nothing, net_aliases = Dict(), instance = nothing,
+                   show_values::Bool = false, layout::Symbol = :grid,
+                   autoroute::Bool = false, bridges::Bool = false, subscripts::Bool = false, check_wiring::Bool = true)
+    layout in (:grid, :flow) || throw(ArgumentError("expected layout=:grid or layout=:flow"))
     columns > 0 || throw(ArgumentError("columns must be positive"))
     placements, labels = _keyed(placements), _keyed(labels)
     net_markers, symbols = _keyed(net_markers), _keyed(symbols)
-    body = design.root_ir
-    nets = Dict(Int(net.id) => string(net.path) for net in Amber.nets(design; limit = typemax(Int)))
-    ground = Int(body.ground_net)
+    scope = _drawing_design(design, instance)
+    (; body, nets, ground) = scope
     specs = NamedTuple[]
     for primitive in body.primitives
-        name = Amber._name(design.names, primitive.name)
+        local_name = Amber._name(scope.names, primitive.name)
+        name = isempty(scope.path) ? local_name : "$(scope.path).$local_name"
         kind = typeof(primitive.kernel).parameters[1]
-        terminals = body.terminal_data[primitive.terminals]
+        terminals = scope.mapping[body.terminal_data[primitive.terminals]]
         pins = get(NAMED_PINS, kind) do
             string.(eachindex(terminals))
         end
@@ -114,15 +128,21 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         if symbol in MOS_VARIANTS && terminals[3] != terminals[4]
             throw(ArgumentError("symbol `$symbol` requires source and bulk on the same net for `$name`"))
         end
-        label = symbol in TWO_PIN_SYMBOLS || symbol in MULTI_PIN_SYMBOLS ? name :
-            name * " · " * replace(string(kind), '_' => ' ')
+        label = symbol in TWO_PIN_SYMBOLS || symbol in MULTI_PIN_SYMBOLS ? local_name :
+            local_name * " · " * replace(string(kind), '_' => ' ')
+        if subscripts
+            label = replace(label, r"[0-9]+$" => digits -> join(Char(0x2080 + (c - '0')) for c in digits))
+        end
+        if show_values && !haskey(labels, name)
+            value = _value_label(primitive.parameters, kind, scope.values)
+            value === nothing || (label *= "\n$value")
+        end
         push!(specs, (; name, kind, symbol, terminals, pins, label))
     end
-    for instance in instances(design; limit = typemax(Int))
-        record = design.root.records[Int(instance.id)]
-        Int(record.parent) == 0 || continue
+    for child in scope.children
+        record = design.root.records[Int(child.id)]
         template = design.templates.templates[Int(record.template)]
-        name = string(instance.path)
+        name = string(child.path)
         pins = [Amber._name(template.names, port.name) for port in template.ports]
         offset = Int(record.connections.start)
         terminals = design.root.connection_data[offset:(offset + length(pins) - 1)]
@@ -149,25 +169,19 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         id === nothing && throw(ArgumentError("unknown net `$name`"))
         aliases[id] = string(alias)
     end
+    for port in scope.ports
+        id = net_ids[port.net]
+        haskey(aliases, id) && continue
+        pins = [p.pin for p in scope.ports if p.net == port.net]
+        aliases[id] = join(pins, ", ") * " · " * port.net
+    end
     visible_nets = Set(Int(id) for spec in specs for id in spec.terminals)
     captions_by_net = [get(aliases, id, nets[id]) for id in visible_nets]
     allunique(captions_by_net) || throw(ArgumentError("displayed net labels must identify distinct nets"))
-    maxnet = maximum(length, captions_by_net; init = 0)
-    captions = [split(get(labels, spec.name, spec.label), '\n') for spec in specs]
-    maxlabel = maximum(length, Iterators.flatten(captions))
-    maxpins = maximum(spec -> length(spec.pins), specs)
-    maxpin = maximum((length(pin) for spec in specs for pin in spec.pins); init = 0)
-    spacing_x = max(5.0 + 0.32maxnet + 0.28maxpin, 1.0 + 0.23maxlabel)
-    spacing_y = max(3.4, 1.8 + 0.42cld(maxpins, 2)) + 0.3 * (maximum(length, captions) - 1)
-    components = Component[]
-    for (index, spec) in enumerate(specs)
-        row, column = divrem(index - 1, columns)
-        placement = get(placements, spec.name, Placement(column * spacing_x, -row * spacing_y))
-        push!(components, Component(spec.name, spec.kind, spec.symbol, get(labels, spec.name, spec.label),
-            spec.terminals, spec.pins, placement))
-    end
+    components = _place_components(specs, placements, labels, captions_by_net, columns,
+        layout, ground, [net_ids[port.net] for port in scope.ports if !port.ground])
     routes = Tuple{Int, Vector{Coordinate}}[]
-    drawing = Schematic(components, nets, aliases, ground, routes, Set{Int}(), Tuple{Int, Coordinate}[])
+    drawing = Schematic(components, nets, aliases, ground, routes, Set{Terminal}(), Coordinate[], Tuple{Int, Coordinate}[], scope.ports)
     links = Dict{Terminal, Vector{Terminal}}()
     for wire in wires
         start, stop = _terminal(drawing, wire.from), _terminal(drawing, wire.to)
@@ -178,33 +192,16 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
             a != b && (a[1] == b[1] || a[2] == b[2]) ||
                 throw(ArgumentError("wire segments must be nonzero and horizontal or vertical"))
         end
-        push!(routes, (start.net, points))
-        from = _visible_terminal(drawing, wire.from)
-        to = _visible_terminal(drawing, wire.to)
-        push!(get!(links, from, Terminal[]), to)
-        push!(get!(links, to, Terminal[]), from)
+        _add_route!(drawing, links, start.net, points, _visible_terminal(drawing, wire.from),
+            _visible_terminal(drawing, wire.to))
     end
-    if !isempty(routes)
-        bynet = Dict{Int, Vector{Terminal}}()
-        for component in components, index in _visible_pins(component)
-            net = component.nets[index]
-            push!(get!(bynet, net, Terminal[]), (component.name, index))
-        end
-        for (net, terminals) in bynet
-            visited = Set{Terminal}()
-            pending = [first(terminals)]
-            while !isempty(pending)
-                terminal = pop!(pending)
-                terminal in visited && continue
-                push!(visited, terminal)
-                append!(pending, get(links, terminal, ()))
-            end
-            length(visited) == length(terminals) && length(terminals) > 1 &&
-                (net != ground || haskey(net_markers, nets[net])) &&
-                push!(drawing.unlabelled, net)
-        end
+    bynet = Dict{Int, Vector{Terminal}}()
+    for component in components, index in _visible_pins(component)
+        push!(get!(bynet, component.nets[index], Terminal[]), (component.name, index))
     end
-    (!isempty(routes) || !isempty(placements)) && _validate_wiring(drawing)
+    autoroute && _route_nearby!(drawing, links, bynet)
+    bridges && _find_bridges!(drawing)
+    check_wiring && (!isempty(routes) || !isempty(placements) || layout === :flow) && _validate_wiring(drawing)
     segments = isempty(net_markers) ? () : _segments(drawing)
     for (name, value) in pairs(net_markers)
         point = convert(Coordinate, value)
@@ -212,8 +209,33 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         net === nothing && throw(ArgumentError("unknown net `$name`"))
         any(segment -> segment[1] == net && _on_segment(point, segment[2], segment[3]), segments) ||
             throw(ArgumentError("marker for `$name` must be on one of its conductors"))
-        net == ground && _validate_ground_marker(drawing, point, segments)
+        check_wiring && net == ground && _validate_ground_marker(drawing, point, segments)
         push!(drawing.markers, (net, point))
+    end
+    autoroute && !haskey(net_markers, get(nets, ground, "")) && _mark_ground_stubs!(drawing, bynet)
+    marked_tips = Set(drawing.markers)
+    for (net, points) in routes, (id, point) in drawing.markers
+        net == id || continue
+        if any(_on_segment(point, a, b) for (a, b) in zip(points, @view points[2:end]))
+            push!(marked_tips, (net, first(points)))
+        end
+    end
+    # Each independently wired group needs just one caption or marker.
+    for (net, terminals) in bynet
+        pending = Set(terminals)
+        for terminal in terminals
+            terminal in pending || continue
+            group = _connected_terminals(links, terminal)
+            setdiff!(pending, group)
+            union!(drawing.unlabelled, group)
+            complete = length(group) == length(terminals) && length(group) > 1 &&
+                net != ground && !any(port -> port.net == nets[net], scope.ports)
+            complete && continue
+            marked = !isempty(marked_tips) && any(group) do (name, index)
+                (net, anchor(drawing, name, index)) in marked_tips
+            end
+            marked || delete!(drawing.unlabelled, terminal)
+        end
     end
     sort!(drawing.markers)
     return drawing
@@ -244,6 +266,7 @@ const SPECIAL_ANCHORS = Dict(
 
 function _transform(placement, (x, y))
     cx, cy = placement.center
+    placement.mirror && (x = -x)
     rotation = placement.rotation
     return (cx + cosd(rotation) * x - sind(rotation) * y,
             cy + sind(rotation) * x + cosd(rotation) * y)
@@ -280,7 +303,9 @@ end
 function _terminal(drawing, (name, index))
     component = _component_named(drawing, name)
     pin = _pin(component, index)
-    return (at = _transform(component.placement, pin.tip), net = component.nets[index])
+    at = _transform(component.placement, pin.tip)
+    direction = sign.(at .- _transform(component.placement, pin.edge))
+    return (; at, direction, net = component.nets[index])
 end
 
 """Return the world coordinate of an Amber terminal's wire anchor."""
@@ -293,6 +318,10 @@ function connectivity(drawing::Schematic)
         for component in drawing.components for (index, pin) in enumerate(component.pins)]
 end
 
+"""List the detail view's ports in declaration order, with their parent nets."""
+schematic_ports(drawing::Schematic) = copy(drawing.ports)
+
+include("layout.jl")
 include("render.jl")
 
 end

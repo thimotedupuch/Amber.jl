@@ -2,8 +2,8 @@ const LIGHT_PALETTE = (ink = "#192632", wire = "#465663", value = "#50616D",
     net = "#176562", block = "#F1F5F6", background = "#FFFFFF")
 const DARK_PALETTE = (ink = "#E6EDF3", wire = "#A5B4C3", value = "#B4C1CD",
     net = "#70D7C7", block = "#202B37", background = "#111923")
-const WIRE_WIDTH = 1.45
-const SYMBOL_WIDTH = 2.0
+const WIRE_WIDTH = 1.6
+const SYMBOL_WIDTH = 2.15
 const PIXELS_PER_UNIT = 72
 
 function _segments(drawing)
@@ -27,26 +27,70 @@ function _component_box(component)
     return (min.(a, b), max.(a, b))
 end
 
-function _validate_wiring(drawing)
+"""A geometric conflict, its location in drawing units and the affected labels or nets."""
+struct LayoutIssue
+    kind::Symbol
+    at::Coordinate
+    message::String
+end
+
+function _require_clear(issues)
+    isempty(issues) || throw(ArgumentError(join((issue.message for issue in issues), "\n")))
+end
+
+_validate_wiring(drawing) = _require_clear(_wiring_issues(drawing))
+
+# Only perpendicular interior crossings with room for an arc can be bridged.
+function _find_bridges!(drawing)
+    segments = [(id, a, b) for (id, path) in drawing.routes
+        for (a, b) in zip(path, @view path[2:end])]
+    all_segments = _segments(drawing)
+    for (id, a, b) in segments, (other, c, d) in segments
+        id != other && a[2] == b[2] && c[1] == d[1] || continue
+        x, y = c[1], a[2]
+        min(a[1], b[1]) + 0.18 < x < max(a[1], b[1]) - 0.18 || continue
+        min(c[2], d[2]) + 0.18 < y < max(c[2], d[2]) - 0.18 || continue
+        box = _path_box(((x,y),); padding = 0.16)
+        any(part -> _boxes_overlap(box, _component_box(part)), drawing.components) && continue
+        # A third conductor or another nearby bend would be obscured by the arc.
+        any(all_segments) do segment
+            segment == (id, a, b) && return false
+            segment == (other, c, d) && return false
+            _boxes_overlap(box, _path_box((segment[2], segment[3])))
+        end && continue
+        any(p -> maximum(abs, p .- (x, y)) < 0.36, drawing.bridges) && continue
+        push!(drawing.bridges, (x, y))
+    end
+    unique!(drawing.bridges)
+end
+
+function _wiring_issues(drawing)
+    issues = LayoutIssue[]
     segments = _segments(drawing)
     boxes = [(component.name, _component_box(component)...) for component in drawing.components]
     for (index, (name, low, high)) in enumerate(boxes)
         for (other, bottom, top) in @view boxes[1:index-1]
             all(i -> max(low[i], bottom[i]) < min(high[i], top[i]), 1:2) &&
-                throw(ArgumentError("component bodies `$name` and `$other` overlap"))
+                push!(issues, LayoutIssue(:body, max.(low, bottom), "component bodies `$name` and `$other` overlap"))
         end
-        for (_, a, b) in segments
+        for (net, a, b) in segments
             all(i -> low[i] < max(a[i], b[i]) && min(a[i], b[i]) < high[i], 1:2) &&
-                throw(ArgumentError("a conductor passes through the body of `$name`"))
+                push!(issues, LayoutIssue(:wire_body, max.(low, min.(a, b)), "conductor `$(drawing.nets[net])` passes through the body of `$name`"))
         end
     end
     for (index, (net, a, b)) in enumerate(segments), (other, c, d) in @view segments[1:index-1]
         net == other && continue
         if all(i -> max(min(a[i], b[i]), min(c[i], d[i])) <=
                 min(max(a[i], b[i]), max(c[i], d[i])), 1:2)
-            throw(ArgumentError("wires for `$(drawing.nets[net])` and `$(drawing.nets[other])` touch or cross"))
+            point = max.(min.(a, b), min.(c, d))
+            if point in drawing.bridges && (a[1] == b[1]) != (c[1] == d[1]) &&
+                    point ∉ (a, b, c, d)
+                continue
+            end
+            push!(issues, LayoutIssue(:crossing, point, "wires for `$(drawing.nets[net])` and `$(drawing.nets[other])` touch or cross"))
         end
     end
+    return issues
 end
 
 function _ground_paths((x, y))
@@ -57,20 +101,24 @@ function _ground_paths((x, y))
     return stem, bars
 end
 
-function _validate_ground_marker(drawing, point, segments)
+_validate_ground_marker(drawing, point, segments) = _require_clear(_ground_issues(drawing, point, segments))
+
+function _ground_issues(drawing, point, segments)
+    issues = LayoutIssue[]
     stem, bars = _ground_paths(point)
     for path in (stem, bars...)
         box = _path_box(path)
         for component in drawing.components
             _boxes_overlap(box, _component_box(component)) &&
-                throw(ArgumentError("ground marker at $point overlaps the body of `$(component.name)`"))
+                push!(issues, LayoutIssue(:ground, point, "ground marker at $point overlaps the body of `$(component.name)`"))
         end
         for (net, a, b) in segments
             net == drawing.ground && continue
             _boxes_overlap(box, _path_box((a, b))) &&
-                throw(ArgumentError("ground marker at $point overlaps a conductor for `$(drawing.nets[net])`"))
+                push!(issues, LayoutIssue(:ground, point, "ground marker at $point overlaps a conductor for `$(drawing.nets[net])`"))
         end
     end
+    return unique(issue -> issue.message, issues)
 end
 
 function _junctions(drawing)
@@ -164,7 +212,7 @@ function _symbol!(stroke, conductor, component)
         conductor([(-0.65, 0), (bubble ? -0.43 : -0.25, 0)])
         bubble && stroke([(-0.34 + 0.09cos(t), 0.09sin(t)) for t in range(0, 2π; length = 33)])
         stroke([(-0.25, -0.40), (-0.25, 0.40)])
-        if kind === :mos_logic
+        if kind in (:mos_logic, :mos_analog)
             stroke([(-0.08, -0.38), (-0.08, 0.38)])
         else
             for y in (-0.32, 0.0, 0.32)
@@ -174,7 +222,11 @@ function _symbol!(stroke, conductor, component)
         for side in (-1, 1)
             conductor([(-0.08, side * 0.32), (0.25, side * 0.32), (0.25, side * 0.65)])
         end
-        if kind === :mos_body_tied
+        if kind === :mos_analog
+            y = pmos ? 0.32 : -0.32
+            tip, base = pmos ? (-0.045, 0.145) : (0.225, 0.035)
+            stroke([(base, y - 0.085), (tip, y), (base, y + 0.085)])
+        elseif kind === :mos_body_tied
             side = pmos ? 1 : -1
             conductor([(-0.08, 0), (0.25, 0), (0.25, side * 0.32)])
             tip, tail = pmos ? (0.19, 0.02) : (0.02, 0.19)
@@ -332,14 +384,18 @@ function _label_positions(groups, obstacles)
     return labels
 end
 
-function _check_label_clearance(labels, boxes)
+_check_label_clearance(labels, boxes) = _require_clear(_label_issues(labels, boxes))
+
+function _label_issues(labels, boxes)
+    issues = LayoutIssue[]
     for (index, box) in enumerate(boxes)
         for other in 1:index-1
             _boxes_overlap(box, boxes[other]; gap = 0.0) || continue
             first_label, second_label = labels[other].value, labels[index].value
-            throw(ArgumentError("schematic labels `$first_label` and `$second_label` overlap"))
+            push!(issues, LayoutIssue(:labels, max.(box[1], boxes[other][1]), "schematic labels `$first_label` and `$second_label` overlap"))
         end
     end
+    return issues
 end
 
 # A strip between protected intervals can only contain straight orthogonal
@@ -371,7 +427,61 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
                 check_layout::Bool = false)
     palette = theme === :light ? LIGHT_PALETTE : theme === :dark ? DARK_PALETTE :
         throw(ArgumentError("expected theme=:light or theme=:dark"))
-    check_layout && _validate_wiring(drawing)
+    scene = _layout_scene(drawing, palette, compact)
+    (; blocks, conductors, outlines, junctions, taps, labels, obstacles) = scene
+    check_layout && _require_clear(_report(drawing, scene))
+    bounds = collect(Iterators.flatten(obstacles))
+    xmin, xmax = extrema(first, bounds) .+ (-0.36, 0.36)
+    ymin, ymax = extrema(last, bounds) .+ (-0.36, 0.36)
+    size = ceil.(Int, PIXELS_PER_UNIT .* (xmax - xmin, ymax - ymin))
+    fig = CM.Figure(; size, figure_padding = 0, backgroundcolor = palette.background)
+    ax = CM.Axis(fig[1, 1]; aspect = CM.DataAspect(), backgroundcolor = palette.background)
+    CM.hidedecorations!(ax)
+    CM.hidespines!(ax)
+    CM.limits!(ax, xmin, xmax, ymin, ymax)
+    for block in blocks
+        CM.poly!(ax, CM.Point2d.(block); color = palette.block, strokewidth = 0)
+    end
+    for (paths, color, linewidth) in ((conductors, palette.wire, WIRE_WIDTH),
+                                     (outlines, palette.ink, SYMBOL_WIDTH))
+        for path in paths
+            CM.lines!(ax, CM.Point2d.(path); color, linewidth,
+                linecap = :round, joinstyle = :round)
+        end
+    end
+    for (x, y) in scene.bridges
+        arc = [CM.Point2d(x + 0.13cos(t), y + 0.13sin(t)) for t in range(π, 0; length = 25)]
+        CM.lines!(ax, [CM.Point2d(x-0.125,y), CM.Point2d(x+0.125,y)];
+            color = palette.background, linewidth = WIRE_WIDTH + 2)
+        CM.lines!(ax, [CM.Point2d(x,y-0.06), CM.Point2d(x,y+0.06)];
+            color = palette.wire, linewidth = WIRE_WIDTH)
+        CM.lines!(ax, arc; color = palette.background, linewidth = WIRE_WIDTH + 4)
+        CM.lines!(ax, arc; color = palette.wire, linewidth = WIRE_WIDTH)
+    end
+    isempty(junctions) || CM.scatter!(ax, CM.Point2d.(junctions); color = palette.ink, markersize = 6.0)
+    isempty(taps) || CM.scatter!(ax, CM.Point2d.(taps); color = palette.net, markersize = 5.5)
+    for label in labels
+        CM.text!(ax, label.at...; text = label.value, fontsize = label.size,
+            align = label.align, color = label.color, font = label.font,
+            rotation = get(label, :rotation, 0.0))
+    end
+    return fig
+end
+
+"""Collect geometric conflicts before export, in original drawing coordinates."""
+layout_report(drawing::Schematic) = _report(drawing, _layout_scene(drawing, LIGHT_PALETTE, false))
+
+function _report(drawing, scene)
+    issues = _wiring_issues(drawing)
+    segments = _segments(drawing)
+    for (net, point) in drawing.markers
+        net == drawing.ground && append!(issues, _ground_issues(drawing, point, segments))
+    end
+    append!(issues, _label_issues(scene.labels, scene.label_boxes))
+    return issues
+end
+
+function _layout_scene(drawing, palette, compact)
     conductors = Vector{Coordinate}[]
     outlines = Vector{Coordinate}[]
     blocks = Vector{Coordinate}[]
@@ -397,7 +507,7 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
         end
         cx, cy = component.placement.center
         rotated = component.placement.rotation % 180 != 0
-        _is_mosfet(component) && !rotated && (cx -= 0.29)
+        _is_mosfet(component) && !rotated && (cx += component.placement.mirror ? 0.29 : -0.29)
         caption = split(component.label, '\n')
         extent = if !_has_symbol(component)
             rotated ? height : _halfheight(component)
@@ -419,12 +529,12 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
         gap = extent + 0.15
         caption_labels = NamedTuple[]
         for (line, content) in enumerate(caption)
-            baseline = 0.22 * (length(caption) - line)
-            at = rotated ? (cx + gap, cy + baseline - 0.11 * (length(caption) - 1)) :
+            baseline = 0.25 * (length(caption) - line)
+            at = rotated ? (cx + gap, cy + baseline - 0.125 * (length(caption) - 1)) :
                 (cx, cy + gap + baseline)
             align = rotated ? (:left, :center) : (:center, :bottom)
             isempty(content) && continue
-            push!(caption_labels, (at, value = content, align, size = line == 1 ? 14 : 12,
+            push!(caption_labels, (at, value = content, align, size = line == 1 ? 15 : 13,
                 color = line == 1 ? palette.ink : palette.value, font = line == 1 ? :bold : :regular))
         end
         push!(groups, (caption_labels, rotated ? (1, 0) : (0, 1)))
@@ -440,8 +550,9 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
                 push!(fixed, (at = at, value = component.pins[index], align, rotation,
                     size = 11, color = palette.value, font = :regular))
             end
-            net in drawing.unlabelled && continue
+            (component.name, index) in drawing.unlabelled && continue
             tip, edge = transform(pin.tip), transform(pin.edge)
+            (net, tip) in drawing.markers && continue
             outward = sign.(tip .- edge)
             at = tip .+ 0.12 .* outward
             align = outward[1] == 0 ? (:center, outward[2] > 0 ? :bottom : :top) :
@@ -475,8 +586,13 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
         end
     end
 
-    junctions = unique!(append!(_junctions(drawing),
-        [point for (net, point) in drawing.markers if net == drawing.ground]))
+    junctions = _junctions(drawing)
+    for (net, point) in drawing.markers
+        net == drawing.ground || continue
+        any(segment -> segment[1] == net && segment[2][2] == segment[3][2] &&
+            _on_segment(point, segment[2], segment[3]), marker_segments) || continue
+        point in junctions || push!(junctions, point)
+    end
     taps = [point for (net, point) in drawing.markers if net != drawing.ground]
     obstacles = [_path_box(path) for path in Iterators.flatten((outlines, blocks))]
     for path in conductors, (a, b) in zip(path, @view path[2:end])
@@ -485,11 +601,16 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
     for point in Iterators.flatten((junctions, taps))
         push!(obstacles, _path_box((point,); padding = 0.045))
     end
+    bridges = copy(drawing.bridges)
+    for point in bridges
+        box = _path_box((point,); padding = 0.17)
+        push!(obstacles, box)
+        compact && push!(protected, box)
+    end
     pushfirst!(groups, (fixed, (0, 0)))
     first_label = length(obstacles) + 1
     labels = _label_positions(groups, obstacles)
     label_boxes = @view obstacles[first_label:end]
-    check_layout && _check_label_clearance(labels, label_boxes)
     if compact
         append!(protected, label_boxes)
         for (_, points) in drawing.routes, point in points
@@ -505,36 +626,11 @@ function figure(drawing::Schematic; theme::Symbol = :light, compact::Bool = fals
         end
         map!(shift, junctions, junctions)
         map!(shift, taps, taps)
+        map!(shift, bridges, bridges)
         map!(box -> map(shift, box), obstacles, obstacles)
         labels = [merge(label, (at = shift(label.at),)) for label in labels]
     end
-    bounds = collect(Iterators.flatten(obstacles))
-    xmin, xmax = extrema(first, bounds) .+ (-0.36, 0.36)
-    ymin, ymax = extrema(last, bounds) .+ (-0.36, 0.36)
-    size = ceil.(Int, PIXELS_PER_UNIT .* (xmax - xmin, ymax - ymin))
-    fig = CM.Figure(; size, figure_padding = 0, backgroundcolor = palette.background)
-    ax = CM.Axis(fig[1, 1]; aspect = CM.DataAspect(), backgroundcolor = palette.background)
-    CM.hidedecorations!(ax)
-    CM.hidespines!(ax)
-    CM.limits!(ax, xmin, xmax, ymin, ymax)
-    for block in blocks
-        CM.poly!(ax, CM.Point2d.(block); color = palette.block, strokewidth = 0)
-    end
-    for (paths, color, linewidth) in ((conductors, palette.wire, WIRE_WIDTH),
-                                     (outlines, palette.ink, SYMBOL_WIDTH))
-        for path in paths
-            CM.lines!(ax, CM.Point2d.(path); color, linewidth,
-                linecap = :round, joinstyle = :round)
-        end
-    end
-    isempty(junctions) || CM.scatter!(ax, CM.Point2d.(junctions); color = palette.ink, markersize = 4.5)
-    isempty(taps) || CM.scatter!(ax, CM.Point2d.(taps); color = palette.net, markersize = 5.5)
-    for label in labels
-        CM.text!(ax, label.at...; text = label.value, fontsize = label.size,
-            align = label.align, color = label.color, font = label.font,
-            rotation = get(label, :rotation, 0.0))
-    end
-    return fig
+    return (; bridges, blocks, conductors, outlines, junctions, taps, labels, obstacles, label_boxes)
 end
 
 """Save an Amber schematic to SVG, PDF or PNG and return the output path."""

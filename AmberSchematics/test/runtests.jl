@@ -147,7 +147,7 @@ end
     design = finish(builder)
     standard = schematic(design)
     @test anchor(standard, :P, 3) != anchor(standard, :P, 4)
-    for variant in (:mos_body_tied, :mos_logic)
+    for variant in (:mos_body_tied, :mos_logic, :mos_analog)
         drawing = schematic(design; symbols = Dict(:P => variant))
         @test anchor(drawing, :P, 3) == anchor(drawing, :P, 4)
         @test connectivity(drawing) == connectivity(standard)
@@ -161,4 +161,46 @@ end
         @test !occursin("fill:rgb(100%, 100%, 100%)", exported)
     end
     @test_throws ArgumentError figure(standard; theme = :unknown)
+end
+
+@testset "Flow layout, values, detail views and diagnostics" begin
+    design = Filter()
+    options = (; layout = :flow, autoroute = true, show_values = true, devices = [:V, :R, :C])
+    drawing = schematic(design; options...)
+    @test [c.label for c in drawing.components] == ["V\n1 V", "R\n1 kΩ", "C\n1 μF"]
+    @test length(drawing.routes) == 2
+    @test drawing.components[2].placement.center[2] == 0
+    @test all(length(points) == 3 for (_, points) in drawing.routes)
+    @test length(drawing.markers) == 2
+    @test isempty(layout_report(drawing))
+    @test drawing.routes == schematic(design; options...).routes
+    custom = schematic(design; options..., labels = Dict(:R => "Trim"),
+        placements = Dict(:R => Placement(2, 1)))
+    @test custom.components[2].label == "Trim"
+    @test custom.components[2].placement.center == (2, 1)
+    detail = schematic(design; instance = :X, show_values = true)
+    @test only(detail.components).name == "X.R"
+    @test only(detail.components).label == "R\n1 kΩ"
+    @test [p.net for p in schematic_ports(detail)] == ["output", "gnd"]
+    @test last(schematic_ports(detail)).ground
+    @test_throws ArgumentError schematic(design; instance = :missing)
+    overlap = Dict(name => Placement(0, 0) for name in (:R, :V, :C))
+    draft = schematic(design; placements = overlap, check_wiring = false)
+    @test count(issue -> issue.kind == :body, layout_report(draft)) == 3
+    @test_throws ArgumentError figure(draft; check_layout = true)
+end
+
+@testset "Mirrors and insulated crossings" begin
+    placements = Dict(:V => Placement(-3, 0; mirror = true), :R => Placement(3, 0),
+        :C => Placement(0, -3; rotation = 270), :X => Placement(0, 3; rotation = 90))
+    wires = [Wire((:V, 1), (:R, 1)), Wire((:C, 1), (:X, 1))]
+    @test_throws ArgumentError schematic(Filter(); placements, wires)
+    drawing = schematic(Filter(); placements, wires, bridges = true)
+    @test anchor(drawing, :V, 1) == (-1.95, 0)
+    @test drawing.bridges == [(0, 0)]
+    @test isempty(AmberSchematics._junctions(drawing))
+    @test isempty(layout_report(drawing))
+    @test ("X", 1) in drawing.unlabelled
+    @test ("C", 1) ∉ drawing.unlabelled
+    @test connectivity(drawing) == connectivity(schematic(Filter()))
 end
