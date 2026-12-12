@@ -51,6 +51,36 @@ Routes must use horizontal and vertical segments. The package rejects routes bet
 
 The diagram represents the top-level design before solver compilation. Amber may already have expanded device packages or catalog components into primitives during circuit construction, and those primitives can appear in the diagram. Subcircuit instances appear as blocks with named ports. Sixteen Amber primitive kinds have dedicated symbols, with visual variants for common drawing conventions and device markings. Other primitives appear as blocks with their kind and terminal indices. Layout is a grid by default.
 
+## Symbol conventions and mathematical labels
+
+Install LaTeXStrings in your application to supply mathematical labels.
+CairoMakie renders formulas with MathTeXEngine. Supported commands follow
+that engine's math syntax. Use an ordinary string for a multiline caption.
+
+```julia
+using LaTeXStrings
+drawing = schematic(design; convention = :iec, layout = :flow, autoroute = true,
+    math_labels = true, labels = Dict(:R => L"R=\frac{V}{I}"),
+    net_aliases = Dict(:input => L"V_{\mathrm{in}}"))
+```
+
+With `math_labels=true`, references like M12 receive mathematical indices.
+Explicit labels take precedence. `show_values=true` adds the value below
+generated references. Use `net_markers` to label fully routed signals.
+
+| Convention | Selected symbols |
+| --- | --- |
+| `:default` | Original symbol library |
+| `:iec` | Rectangular resistor and three-arc inductor |
+| `:ansi` | Zigzag resistor and conductance |
+| `:analog` | Continuous MOS channel with source arrow |
+| `:logic` | Continuous MOS channel with PMOS gate bubble |
+| `:teaching` | Rectangular resistor, wider capacitor plates and internal body ties |
+
+These are style presets inspired by drawing conventions. A separate bulk
+connection always retains the four-terminal MOS symbol. Explicit `symbols`
+overrides take precedence and must be electrically compatible.
+
 ## Automatic layout and diagnostics
 
 ```julia
@@ -58,6 +88,16 @@ drawing = schematic(design; layout = :flow, autoroute = true, show_values = true
 issues = layout_report(drawing)
 isempty(issues) && save_schematic("filter.svg", drawing; check_layout = true)
 ```
+
+Use `layout = :structure` for MOS circuits. The placement pass looks for
+shared-source pairs with a tail device, folded branches, cross-coupled
+clocked latches, current mirrors, CMOS inverters and two-device stacks.
+It uses drain, gate and source identities within the selected devices.
+Choose a stage with `devices` when several groups share nodes. The first
+pinned member translates a group and all explicit placements take priority.
+Unmatched devices use flow placement. Recognition is heuristic and ambiguous
+branches may require explicit placement. The StrongARM example uses this
+placement pass and provides explicit routes and signal markers.
 
 Flow layout follows connectivity from sources and input ports, placing grounded
 branches vertically. Explicit placements take priority. Routing tries short

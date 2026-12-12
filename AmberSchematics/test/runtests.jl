@@ -204,3 +204,49 @@ end
     @test ("C", 1) ∉ drawing.unlabelled
     @test connectivity(drawing) == connectivity(schematic(Filter()))
 end
+
+using LaTeXStrings
+
+@circuit SchematicDifferentialPair() begin
+    vdd = node(); g = ground(); tail = node(); bias = node()
+    a = node(); b = node(); l = node(); r = node()
+    Left = nmos(l, a, tail, g)
+    Right = nmos(r, b, tail, g)
+    Sink = nmos(tail, bias, g, g)
+    P1 = pmos(l, l, vdd, vdd)
+    P2 = pmos(r, l, vdd, vdd)
+end
+
+@testset "Symbol conventions, mathematical labels and transistor placement" begin
+    design = SchematicDifferentialPair()
+    d = schematic(design; layout = :structure, convention = :analog, math_labels = true)
+    @test connectivity(d) == connectivity(schematic(design))
+    @test d.components[1].symbol == :nmos
+    @test d.components[2].placement.mirror
+    @test d.components[3].symbol == :mos_analog
+    @test d.components[4].label isa LaTeXString
+    @test anchor(d, :Sink, 1)[1] == (anchor(d, :Left, 3)[1] + anchor(d, :Right, 3)[1]) / 2
+    @test anchor(d, :Left, 1)[1] == anchor(d, :P1, 1)[1]
+    pinned = schematic(design; layout = :structure, placements = Dict(:Sink => Placement(12, 0)))
+    @test anchor(pinned, :Left, 1) .- anchor(d, :Left, 1) == (7.75, -3)
+    mirror = schematic(design; layout = :structure, devices = [:P1, :P2], convention = :logic)
+    @test mirror.components[1].placement.mirror
+    @test all(c -> c.symbol == :mos_logic, mirror.components)
+    @test_throws ArgumentError schematic(design; convention = :unknown)
+    @test schematic(Filter(); convention = :iec).components[2].symbol == :iec_resistor
+    @test schematic(Filter(); convention = :teaching).components[3].symbol == :wide_capacitor
+    sheet = schematic(Filter(); labels = Dict(:R => L"R=\frac{V}{I}"),
+        net_aliases = Dict(:input => L"V_{\mathrm{in}}^{+}"))
+    @test sheet.components[2].label isa LaTeXString
+    @test isempty(layout_report(sheet))
+end
+
+@testset "Mathematical reference with an SI value" begin
+    builder = CircuitBuilder(:ReferenceValues)
+    a = node!(builder, :a)
+    b = ground!(builder)
+    add!(builder, resistor(a, b; value = 2200); name = :R12)
+    d = schematic(finish(builder); math_labels = true, show_values = true)
+    @test only(d.components).label == (L"R_{12}", "2.2 kΩ")
+    @test isempty(layout_report(d))
+end

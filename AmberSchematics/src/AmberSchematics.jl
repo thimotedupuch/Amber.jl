@@ -1,19 +1,49 @@
 module AmberSchematics
 
 import Amber
+using LaTeXStrings: LaTeXString, latexstring
+import MathTeXEngine as TeX
 import CairoMakie as CM
 
 export schematic, connectivity, schematic_ports, anchor, Placement, Wire, figure, save_schematic
 export layout_report, LayoutIssue
+
+const Caption = Union{String, LaTeXString}
+_caption_lines(value::LaTeXString) = [value]
+_caption_lines(value) = split(value, '\n')
+_caption_lines(value::Tuple{LaTeXString, String}) = value
+
+function _reference(name)
+    parts = match(r"^([a-zA-Z]+)([0-9]+)$", name)
+    isnothing(parts) && return name
+    return latexstring(parts[1], "_{", parts[2], "}")
+end
+
+function _default_symbol(kind, terminals, convention)
+    if kind in MOSFETS && terminals[3] == terminals[4]
+        convention === :analog && return :mos_analog
+        convention === :logic && return :mos_logic
+        convention === :teaching && return :mos_body_tied
+    elseif kind === :resistor && convention in (:iec, :teaching)
+        return :iec_resistor
+    elseif kind === :conductance && convention === :ansi
+        return :zigzag
+    elseif kind === :capacitor && convention === :teaching
+        return :wide_capacitor
+    elseif kind === :inductor && convention === :iec
+        return :iec_inductor
+    end
+    return kind
+end
 
 const Coordinate = NTuple{2, Float64}
 const Terminal = Tuple{String, Int}
 const MOSFETS = (:nmos, :pmos)
 const MOS_VARIANTS = (:mos_body_tied, :mos_logic, :mos_analog)
 const DIODE_VARIANTS = (:zener, :schottky, :led, :photodiode)
-const CAPACITOR_VARIANTS = (:polarized_capacitor, :variable_capacitor)
-const RESISTOR_VARIANTS = (:iec_resistor, :variable_resistor)
-const TWO_PIN_SYMBOLS = (:resistor, :conductance, :capacitor, :inductor, :diode,
+const CAPACITOR_VARIANTS = (:polarized_capacitor, :variable_capacitor, :wide_capacitor)
+const RESISTOR_VARIANTS = (:iec_resistor, :variable_resistor, :zigzag)
+const TWO_PIN_SYMBOLS = (:resistor, :conductance, :capacitor, :inductor, :iec_inductor, :diode,
     :voltage_source, :sine_source, :current_source, :ccvs, :cccs, DIODE_VARIANTS...,
     CAPACITOR_VARIANTS..., RESISTOR_VARIANTS...)
 const NAMED_PINS = Dict(
@@ -31,6 +61,7 @@ function _select_symbol(kind, requested)
     requested isa Symbol || throw(ArgumentError("symbol overrides must be Symbols"))
     compatible = kind === :diode ? DIODE_VARIANTS :
         kind === :capacitor ? CAPACITOR_VARIANTS :
+        kind === :inductor ? (:iec_inductor,) :
         kind in (:resistor, :conductance) ? RESISTOR_VARIANTS :
         kind in MOSFETS ? MOS_VARIANTS :
         kind === :voltage_source ? (:sine_source,) : ()
@@ -66,7 +97,7 @@ struct Component
     name::String
     kind::Symbol
     symbol::Symbol
-    label::String
+    label::Union{Caption, Tuple{LaTeXString, String}}
     nets::Vector{Int}
     pins::Vector{String}
     placement::Placement
@@ -75,7 +106,7 @@ end
 struct Schematic
     components::Vector{Component}
     nets::Dict{Int, String}
-    net_aliases::Dict{Int, String}
+    net_aliases::Dict{Int, Caption}
     ground::Int
     routes::Vector{Tuple{Int, Vector{Coordinate}}}
     unlabelled::Set{Terminal}
@@ -108,8 +139,11 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
                    wires = Wire[], net_markers = Dict(), symbols = Dict(), columns::Integer = 3,
                    devices = nothing, net_aliases = Dict(), instance = nothing,
                    show_values::Bool = false, layout::Symbol = :grid,
+                   convention::Symbol = :default, math_labels::Bool = false,
                    autoroute::Bool = false, bridges::Bool = false, subscripts::Bool = false, check_wiring::Bool = true)
-    layout in (:grid, :flow) || throw(ArgumentError("expected layout=:grid or layout=:flow"))
+    convention in (:default, :iec, :ansi, :analog, :logic, :teaching) ||
+        throw(ArgumentError("unknown symbol convention $convention"))
+    layout in (:grid, :flow, :structure) || throw(ArgumentError("unknown layout $layout"))
     columns > 0 || throw(ArgumentError("columns must be positive"))
     placements, labels = _keyed(placements), _keyed(labels)
     net_markers, symbols = _keyed(net_markers), _keyed(symbols)
@@ -124,18 +158,22 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         pins = get(NAMED_PINS, kind) do
             string.(eachindex(terminals))
         end
-        symbol = _select_symbol(kind, get(symbols, name, kind))
+        symbol = _select_symbol(kind, get(symbols, name, _default_symbol(kind, terminals, convention)))
         if symbol in MOS_VARIANTS && terminals[3] != terminals[4]
             throw(ArgumentError("symbol `$symbol` requires source and bulk on the same net for `$name`"))
         end
         label = symbol in TWO_PIN_SYMBOLS || symbol in MULTI_PIN_SYMBOLS ? local_name :
             local_name * " · " * replace(string(kind), '_' => ' ')
-        if subscripts
+        if math_labels
+            label = _reference(label)
+        elseif subscripts
             label = replace(label, r"[0-9]+$" => digits -> join(Char(0x2080 + (c - '0')) for c in digits))
         end
         if show_values && !haskey(labels, name)
             value = _value_label(primitive.parameters, kind, scope.values)
-            value === nothing || (label *= "\n$value")
+            if value !== nothing
+                label = label isa LaTeXString ? (label, value) : string(label, "\n", value)
+            end
         end
         push!(specs, (; name, kind, symbol, terminals, pins, label))
     end
@@ -163,11 +201,11 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         name in names || throw(ArgumentError("unknown component `$name`"))
     end
     net_ids = Dict(name => id for (id, name) in nets)
-    aliases = Dict{Int, String}()
+    aliases = Dict{Int, Caption}()
     for (name, alias) in net_aliases
         id = get(net_ids, string(name), nothing)
         id === nothing && throw(ArgumentError("unknown net `$name`"))
-        aliases[id] = string(alias)
+        aliases[id] = alias isa LaTeXString ? alias : string(alias)
     end
     for port in scope.ports
         id = net_ids[port.net]
@@ -178,6 +216,7 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
     visible_nets = Set(Int(id) for spec in specs for id in spec.terminals)
     captions_by_net = [get(aliases, id, nets[id]) for id in visible_nets]
     allunique(captions_by_net) || throw(ArgumentError("displayed net labels must identify distinct nets"))
+    layout === :structure && _structure_placements!(placements, specs, ground)
     components = _place_components(specs, placements, labels, captions_by_net, columns,
         layout, ground, [net_ids[port.net] for port in scope.ports if !port.ground])
     routes = Tuple{Int, Vector{Coordinate}}[]
@@ -201,7 +240,7 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
     end
     autoroute && _route_nearby!(drawing, links, bynet)
     bridges && _find_bridges!(drawing)
-    check_wiring && (!isempty(routes) || !isempty(placements) || layout === :flow) && _validate_wiring(drawing)
+    check_wiring && (!isempty(routes) || !isempty(placements) || layout !== :grid) && _validate_wiring(drawing)
     segments = isempty(net_markers) ? () : _segments(drawing)
     for (name, value) in pairs(net_markers)
         point = convert(Coordinate, value)
@@ -321,6 +360,7 @@ end
 """List the detail view's ports in declaration order, with their parent nets."""
 schematic_ports(drawing::Schematic) = copy(drawing.ports)
 
+include("structures.jl")
 include("layout.jl")
 include("render.jl")
 

@@ -4,6 +4,8 @@ version = "0.1.0"
 authors = ["Amber contributors"]
 
 [deps]
+LaTeXStrings = "b964fa9f-0449-5b57-a5c2-d3ea65f4040f"
+MathTeXEngine = "0a4f8689-d25c-4efe-a92b-7142dfc1aa53"
 Amber = "2c7a1e4c-6de2-4e12-9714-7d38608cb52a"
 CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
 
@@ -11,6 +13,8 @@ CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
 Amber = {path = "../Amber"}
 
 [compat]
+LaTeXStrings = "1"
+MathTeXEngine = "0.6"
 Amber = "0.1"
 CairoMakie = "0.15"
 julia = "1.10"

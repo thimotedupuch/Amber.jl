@@ -58,7 +58,7 @@ function _flow_slot(spec, ground, depths, pitch)
 end
 
 function _place_components(specs, placements, labels, net_captions, columns, layout, ground, inputs)
-    captions = [split(get(labels, spec.name, spec.label), '\n') for spec in specs]
+    captions = [_caption_lines(get(labels, spec.name, spec.label)) for spec in specs]
     maxlabel = maximum(length, Iterators.flatten(captions))
     maxpins = maximum(spec -> length(spec.pins), specs)
     maxpin = maximum((length(pin) for spec in specs for pin in spec.pins); init = 0)

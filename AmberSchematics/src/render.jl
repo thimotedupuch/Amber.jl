@@ -273,7 +273,7 @@ function _symbol!(stroke, conductor, component)
             conductor([(side * 0.41, 0), (side * 0.60, 0)])
         end
         kind === :variable_resistor && _arrow!(stroke, (-0.22, -0.32), (0.22, 0.32))
-    elseif kind === :resistor
+    elseif kind in (:resistor, :zigzag)
         conductor([(-0.60, 0), (-0.42, 0)])
         stroke([(-0.42, 0), [(x, isodd(i) ? 0.13 : -0.13)
             for (i, x) in enumerate(range(-0.35, 0.35; length = 6))]..., (0.42, 0)])
@@ -284,12 +284,17 @@ function _symbol!(stroke, conductor, component)
         stroke([(-0.10, -0.27), (-0.10, 0.27)])
         stroke([(0.10 + 1.1y^2, y) for y in range(-0.27, 0.27; length = 25)])
         mark((-0.27, 0.22), true)
-    elseif kind in (:capacitor, :variable_capacitor)
+    elseif kind in (:capacitor, :variable_capacitor, :wide_capacitor)
+        h = kind === :wide_capacitor ? 0.36 : 0.27
         for side in (-1, 1)
             conductor([(side * 0.60, 0), (side * 0.10, 0)])
-            stroke([(side * 0.10, -0.27), (side * 0.10, 0.27)])
+            stroke([(side * 0.10, -h), (side * 0.10, h)])
         end
         kind === :variable_capacitor && _arrow!(stroke, (-0.28, -0.32), (0.28, 0.32))
+    elseif kind === :iec_inductor
+        for center in (-0.4, 0.0, 0.4)
+            stroke([(center + 0.2cos(t), 0.2sin(t)) for t in range(π, 0; length = 32)])
+        end
     elseif kind === :inductor
         for center in (-0.45, -0.15, 0.15, 0.45)
             stroke([(center + 0.15cos(t), 0.23sin(t)) for t in range(π, 0; length = 24)])
@@ -330,8 +335,18 @@ function _symbol!(stroke, conductor, component)
 end
 
 function _label_box(label, font)
-    glyph_box = CM.Makie.text_bb(String(label.value), font, Float32(label.size))
-    width, height = glyph_box.widths[1:2] ./ PIXELS_PER_UNIT
+    if label.value isa LaTeXString
+        elements = TeX.generate_tex_elements(label.value)
+        isempty(elements) && throw(ArgumentError("empty mathematical caption"))
+        extent(axis, lo, hi) = maximum(p[axis] + s * hi(e) for (e,p,s) in elements) -
+            minimum(p[axis] + s * lo(e) for (e,p,s) in elements)
+        scale = label.size / PIXELS_PER_UNIT
+        width = scale * (extent(1, TeX.leftinkbound, TeX.rightinkbound) + 0.12)
+        height = scale * (extent(2, TeX.bottominkbound, TeX.topinkbound) + 0.12)
+    else
+        glyph_box = CM.Makie.text_bb(String(label.value), font, Float32(label.size))
+        width, height = glyph_box.widths[1:2] ./ PIXELS_PER_UNIT
+    end
     horizontal, vertical = label.align
     x = horizontal === :left ? 0 : horizontal === :right ? -width : -width / 2
     y = vertical === :bottom ? 0 : vertical === :top ? -height : -height / 2
@@ -508,7 +523,7 @@ function _layout_scene(drawing, palette, compact)
         cx, cy = component.placement.center
         rotated = component.placement.rotation % 180 != 0
         _is_mosfet(component) && !rotated && (cx += component.placement.mirror ? 0.29 : -0.29)
-        caption = split(component.label, '\n')
+        caption = _caption_lines(component.label)
         extent = if !_has_symbol(component)
             rotated ? height : _halfheight(component)
         elseif _is_mosfet(component)
@@ -528,13 +543,14 @@ function _layout_scene(drawing, palette, compact)
         end
         gap = extent + 0.15
         caption_labels = NamedTuple[]
+        line_spacing = first(caption) isa LaTeXString ? 0.36 : 0.25
         for (line, content) in enumerate(caption)
-            baseline = 0.25 * (length(caption) - line)
-            at = rotated ? (cx + gap, cy + baseline - 0.125 * (length(caption) - 1)) :
+            baseline = line_spacing * (length(caption) - line)
+            at = rotated ? (cx + gap, cy + baseline - line_spacing / 2 * (length(caption) - 1)) :
                 (cx, cy + gap + baseline)
             align = rotated ? (:left, :center) : (:center, :bottom)
             isempty(content) && continue
-            push!(caption_labels, (at, value = content, align, size = line == 1 ? 15 : 13,
+            push!(caption_labels, (at, value = content, align, size = content isa LaTeXString ? 20 : line == 1 ? 15 : 13,
                 color = line == 1 ? palette.ink : palette.value, font = line == 1 ? :bold : :regular))
         end
         push!(groups, (caption_labels, rotated ? (1, 0) : (0, 1)))
@@ -557,7 +573,8 @@ function _layout_scene(drawing, palette, compact)
             at = tip .+ 0.12 .* outward
             align = outward[1] == 0 ? (:center, outward[2] > 0 ? :bottom : :top) :
                 (outward[1] > 0 ? :left : :right, :center)
-            label = (at, value = get(drawing.net_aliases, net, drawing.nets[net]), align, size = 12, color = palette.net, font = :regular)
+            value = get(drawing.net_aliases, net, drawing.nets[net])
+            label = (at, value, align, size = value isa LaTeXString ? 18 : 12, color = palette.net, font = :regular)
             push!(groups, ([label], outward))
         end
         if compact
@@ -581,7 +598,8 @@ function _layout_scene(drawing, palette, compact)
             end
             at = on_horizontal ? (x, y + 0.14) : (x - 0.14, y)
             align = on_horizontal ? (:center, :bottom) : (:right, :center)
-            label = (at, value = get(drawing.net_aliases, net, drawing.nets[net]), align, size = 13, color = palette.net, font = :bold)
+            value = get(drawing.net_aliases, net, drawing.nets[net])
+            label = (at, value, align, size = value isa LaTeXString ? 18 : 13, color = palette.net, font = :bold)
             pushfirst!(groups, ([label], on_horizontal ? (0, 1) : (-1, 0)))
         end
     end

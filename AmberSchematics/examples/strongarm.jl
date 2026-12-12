@@ -1,4 +1,4 @@
-using Amber, AmberSchematics
+using Amber, AmberSchematics, LaTeXStrings
 
 @circuit Comparator() begin
     VDD = node(); VSS = ground(); CLK = node()
@@ -29,15 +29,15 @@ using Amber, AmberSchematics
     M22 = pmos(XR, CLK, VDD, VDD)
 end
 
-function stage(name, positions, wires, markers)
-    mirrored = (2,5,7,9,11,13,15,17,20,22)
-    placements = Dict(Symbol(:M,i) => Placement(x + (i in mirrored ? 0.25 : -0.25), y;
-        mirror = i in mirrored) for (i,(x,y)) in positions)
-    symbols = Dict(m => :mos_analog for m in keys(placements))
-    aliases = Dict(:VP=>"Vin+", :VN=>"Vin−", :AN=>"A−", :AP=>"A+", :QP=>"Q+", :QN=>"Q−",
-        :BP=>"Vbp", :BPC=>"Vbpc", :BNC=>"Vbnc", :BN=>"Vbn", :BT=>"Vtail")
-    drawing = schematic(Comparator(); devices=keys(placements), placements, wires, symbols,
-        bridges=true, subscripts=true, net_aliases=aliases, net_markers=markers)
+function stage(name, indices, wires, markers)
+    devices = [Symbol(:M, i) for i in indices]
+    aliases = Dict(:VP => L"V_{\mathrm{in}}^{+}", :VN => L"V_{\mathrm{in}}^{-}",
+        :AN => L"A^{-}", :AP => L"A^{+}", :QP => L"Q^{+}", :QN => L"Q^{-}",
+        :BP => L"V_{\mathrm{bp}}", :BPC => L"V_{\mathrm{bpc}}", :BNC => L"V_{\mathrm{bnc}}",
+        :BN => L"V_{\mathrm{bn}}", :BT => L"V_{\mathrm{tail}}", :VDD => L"V_{\mathrm{DD}}",
+        :CLK => L"\mathrm{CLK}", :XL => L"X_L", :XR => L"X_R")
+    drawing = schematic(Comparator(); devices, layout = :structure, convention = :analog,
+        math_labels = true, wires, bridges = true, net_aliases = aliases, net_markers = markers)
     @assert isempty(layout_report(drawing))
     output = isempty(ARGS) ? pwd() : only(ARGS)
     mkpath(output)
@@ -51,8 +51,7 @@ function link(i,p,j,q,via...)
     Wire((Symbol(:M,i),p),(Symbol(:M,j),q);via)
 end
 
-stage("folded", Dict(1=>(3,6),2=>(6,6),3=>(4.5,3),4=>(0,9),5=>(9,9),
-    6=>(0,6),7=>(9,6),8=>(0,3),9=>(9,3),10=>(0,0),11=>(9,0)), [
+stage("folded", 1:11, [
     link(4,3,5,3,(0,10.5),(9,10.5)),
     link(4,1,6,3),link(5,1,7,3),
     link(4,1,1,1,(0,7.5),(3,7.5)),link(5,1,2,1,(9,7.5),(6,7.5)),
@@ -61,8 +60,7 @@ stage("folded", Dict(1=>(3,6),2=>(6,6),3=>(4.5,3),4=>(0,9),5=>(9,9),
     link(10,3,11,3,(0,-1.5),(9,-1.5)),link(3,3,10,3,(4.5,-1.5),(0,-1.5))
 ],Dict(:VDD=>(4.5,10.5),:VSS=>(4.5,-1.5),:AN=>(0,4.5),:AP=>(9,4.5)))
 
-stage("strongarm", Dict(12=>(6,3),13=>(10,3),14=>(8,0),15=>(6,6),16=>(10,6),
-    17=>(6,9),18=>(10,9),19=>(3,9),20=>(13,9),21=>(0,9),22=>(16,9)), [
+stage("strongarm", 12:22, [
     [link(i,3,j,3,(x,10.5),(y,10.5)) for (i,j,x,y) in
         [(21,19,0,3),(19,17,3,6),(17,18,6,10),(18,20,10,13),(20,22,13,16)]]...,
     link(15,2,17,2), link(16,2,18,2),
