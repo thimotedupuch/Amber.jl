@@ -52,4 +52,22 @@ function AmberLearning.compile_rc_batch(block::AmberLearning.LoadedRC, dt::Real,
     return Reactant.@compile run(inputs, scales)
 end
 
+function _device_sequence(x, state, decay, weights)
+    output = similar(x)
+    Reactant.@trace for k in 1:size(x, 2)
+        state = state .+ decay .* (reshape(x[:, k], 1, :) .- state)
+        output[:, k] = vec(sum(weights .* state; dims = 1))
+    end
+    return (; output, state)
+end
+
+function AmberLearning.compile_sequence(m::AmberLearning.RCStateSpace, dt::Real, x, state)
+    AmberLearning._check_sequence(m, dt, x, state)
+    T = eltype(x)
+    decay = T.(-expm1.(-dt ./ m.tau))
+    weights = T.(m.weights)
+    run(input, initial) = _device_sequence(input, initial, decay, weights)
+    return Reactant.@compile run(x, state)
+end
+
 end

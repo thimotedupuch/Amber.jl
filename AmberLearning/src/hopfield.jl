@@ -34,7 +34,7 @@ end
 
 function _hopfield_probe!(b, g, a, other, sample, cell; centered)
     difference = node!(b)
-    square = node!(b)
+    square = node!(b, Symbol(:cell_square_, cell))
     held = node!(b)
     readout = node!(b, Symbol(:local_update_, cell))
     add!(b, voltage_controlled_voltage_source(a, other, difference, g))

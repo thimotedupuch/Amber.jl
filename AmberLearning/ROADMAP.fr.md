@@ -5,6 +5,7 @@
 **Premier livrable — une bibliothèque de blocs réutilisables dans un circuit Amber.** Un utilisateur doit pouvoir construire un réseau en quelques lignes, remplacer un seul étage par son propre sous-circuit, puis mesurer l’effet du remplacement sans réécrire le protocole d’apprentissage. Deux applications guideront la conception, un réseau résiduel et un détecteur d’ordre temporel. La mémoire oscillatoire servira à vérifier que l’interface accepte aussi les couplages réciproques.
 
 ## API du paquet
+- [Gradients en circuit](Sequences.fr.md) — modèles temporels RC et liquides, lecture incrémentale locale du DEQ réciproque et lots de séquences Reactant.
 
 - [Navigation](src/navigation.jl) — depuis un chemin Lux ou un indice physique, accéder aux cellules avec `layer_info`, aux paramètres et gradients avec `layer_parameters`, aux tensions avec `observe_layer`. Le parcours inverse passe par `device_origin`.
 - [État temporel](src/rc_batch.jl) — `RCStep` conserve les tensions dans l’état LuxCore. La traduction automatique d’une chaîne avec état en circuit adjoint reste à faire.

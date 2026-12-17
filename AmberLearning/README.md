@@ -1,12 +1,24 @@
 # AmberLearning
 
-AmberLearning provides software and circuit models for analog neural networks. The software model
-evaluates batches of an ideal crossbar network and differentiates them with
-Enzyme. The circuit model generates an Amber netlist with separate forward and
-reverse signal routes and measures its outputs and gradients in a transient
-simulation. Both models support dense layers, linear and tanh activations,
-bias columns, sequential composition and residual connections. A separate
-reciprocal Hopfield circuit supports Equilibrium Propagation.
+AmberLearning connects trainable neural models to analog circuits in Julia.
+Use Lux to compose supported layers, Enzyme to differentiate the ideal model
+and Reactant to run batches in parallel. Amber simulates the electrical
+network, including the signals used to form gradients at individual cells.
+
+| Goal | Start here |
+|---|---|
+| Map a Lux network to conductances and inspect a device | [Lux and audited circuits](#from-a-lux-model-to-an-audited-circuit) |
+| Run sequences in parallel and carry state between chunks | [State-space sequences](#state-space-sequences) |
+| Measure gradients inside a simulated circuit | [Local gradients](#local-gradients) |
+| Calibrate a device from measurements | [Calibration](#stateful-simulation-and-measurement-based-calibration) |
+| Connect reusable components to an Amber circuit | [Circuit blocks](#circuit-blocks-and-experiments) |
+
+The French research guide [Apprendre dans le circuit](../docs/analogique/analogique.pdf)
+covers electrical interfaces, learning rules and physical implementations of
+Kolmogorov–Arnold networks. The shared-basis implicit KAN and the two-phase
+implicit crossbar are design proposals. The [Typst source](../docs/analogique/analogique.typ)
+and [standalone Julia basis comparison](../docs/analogique/banc.jl) accompany
+the guide. See the [roadmap](ROADMAP.fr.md) for the status of each research direction.
 
 From the repository root, install and test with Julia 1.11 or later:
 
@@ -152,6 +164,80 @@ sweep is much larger. Use `switches` (Ω), `limits` (V) and `csv` to vary
 routing resistance and TIA saturation separately. Pass `levels = 256` for
 a single adjacent-level write on a feasible cell. Each continuous direction and step requires two new circuit
 runs per sample. Writes here are continuous, with a bounded step.
+
+## State-space sequences
+
+`RCStateSpace` models independent low-pass modes driven by one input,
+with a signed linear readout. Time constants and sample durations are in
+seconds. Each row of the input matrix is an independent sequence. Each
+column holds a constant input for one interval.
+
+```julia
+using AmberLearning
+
+bank = RCStateSpace([1e-3, 3e-3], [0.8, -0.2])
+dt = 1e-3
+x = Float32[0.2 -0.3 0.1; -0.5 0 0.1]
+a = run_sequence(bank, dt, x)
+b = run_sequence(bank, dt, x; state = a.state)
+whole = run_sequence(bank, dt, hcat(x, x))
+@assert hcat(a.output, b.output) ≈ whole.output
+```
+
+For parallel execution, run both snippets in the
+[examples environment](examples/Project.toml). The compiled function accepts
+new inputs and initial states with the same shapes and types. Recompile
+when the time constants, weights or sampling interval change.
+
+```julia
+import Reactant
+Reactant.set_default_backend("cpu")
+u, initial = map(Reactant.to_rarray, (x, zeros(Float32, 2, size(x, 1))))
+predict = compile_sequence(bank, dt, u, initial)
+first_chunk = predict(u, initial)
+second_chunk = predict(u, first_chunk.state)
+@assert Array(second_chunk.output) ≈ b.output
+```
+
+The state has one row per mode and one column per sequence. Reuse the
+initial state for unrelated examples. The reduced model samples the exact
+response at the end of each hold. A physical loss accumulator also sees
+the trajectory **between** samples.
+
+## Local gradients
+
+The following Amber simulations return gradients without applying an
+optimizer or programming weights. Each transient starts discharged.
+
+```julia
+using AmberLearning
+
+stimulus = [0.2, -0.3, 0.1]
+target = [0.0, 0.1, -0.1]
+bank = RCStateSpace([1e-3, 3e-3], [0.8, -0.2])
+rc = sequence_gradient(bank, stimulus, target, 1e-3; substeps = 400)
+rc.gradient.weights, rc.gradient.logtau
+
+cell = LiquidCell(leak = 0.6, gain = 1.2, feedback = 0.8)
+liquid = liquid_gradient(cell, [1.0, -2.0, 0.5], [0.2, 0.1, 0.4]; duration = 0.5)
+liquid.gradient.leak, liquid.gradient.gain, liquid.gradient.feedback
+
+net = HopfieldCrossbar(1, (2, 2), 2; centered = true, probes = [9, 2])
+eq = deq_gradient(net, [0.4], [0.14, -0.07])
+@assert eq.cells == [9, 2]
+```
+
+| Model | Objective and gradient convention |
+|---|---|
+| [RC bank](Sequences.fr.md) | Time average of half the squared error. Divide each log-time gradient by its time constant to obtain the derivative per second. |
+| [Liquid Neural ODE](Liquid.fr.md) | Integral of squared error. Julia encodes the sigmoid gate. The circuit integrates the state and forward sensitivities. |
+| [Reciprocal DEQ](DEQ.fr.md) | Half squared error at equilibrium. The zero-frequency small-signal response of local squarers gives derivatives in probe order with respect to normalized conductances. |
+
+For the DEQ, divide by `net.reference_conductance` for derivatives per siemens.
+Pass `diagnostics = true` to reconstruct the complete gradient independently
+from internal node voltages. This method relies on reciprocity and an ideal
+small-signal analysis. A physical demodulator and its measurement noise
+remain to be modeled.
 
 ## Stateful simulation and measurement-based calibration
 
