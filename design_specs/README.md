@@ -1,0 +1,5 @@
+# Design notes
+
+- **Component and simulation references** — [component keywords](component_keyword_audit.md), [passive models](passive_model_catalog.md), [parameter dependencies](parameter_dependency_graphs.md), [transient migration](transient_api_migration.md), and [DAE initialization](dae_initialization.md).
+- **Progress reports** — [device models](device_model_progress.md), [transient engine](transient_engine_progress.md), [analysis workbenches](analysis_workbench_progress.md), and [compiler optimizations](compiler_optimization_progress.md).
+- **Compiler and solver studies** — [structural solve](structural_solve_regression_study.md), [linear reduction](linear_reduction_regression_study.md), [compiled solve plans](compiled_solve_plans.md), [parallel assembly](parallel_assembly.md), [template reuse](template_plan_reuse.md), [bounded specialization](bounded_specialization.md), [constitutive programs](constitutive_programs.md), and [numerical cache identities](numerical_cache_identities.md). The studies describe the implementations and measurements at the time of writing.

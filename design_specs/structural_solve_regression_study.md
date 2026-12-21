@@ -99,4 +99,3 @@ This study compares strategies within the implementation. It does not measure
 historical-checkout default-path timing or claim broad performance equivalence.
 
 - [Raw measurements](measurements/structural_solve_plan_julia_1_13.toml)
-- [Performance chart](structural_solve_benchmark.html)

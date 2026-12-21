@@ -118,4 +118,3 @@ was not rerun for this isolated opt-in addition. `git diff --check` is clean.
 
 - [Benchmark driver](../benchmark/linear_reduction.jl)
 - [Raw measurements](measurements/linear_reduction_julia_1_13.toml)
-- [Chart](linear_reduction_benchmark.html)
