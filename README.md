@@ -63,7 +63,8 @@ using Pkg
 Pkg.add(url="https://github.com/thimotedupuch/Amber.jl", subdir="Amber")
 ```
 
-The repository contains four sibling packages: [Amber](Amber/),
+The repository contains five sibling packages: [Amber](Amber/),
+[AmberComponents](AmberComponents/) for named pins and model selection,
 [AmberMakie](AmberMakie/), [AmberSchematics](AmberSchematics/), and
 [AmberLearning](AmberLearning/), which trains analog circuits with
 LuxCore, Enzyme and Optimisers.
@@ -1049,13 +1050,19 @@ as portable data.
 
 ## Device and model reference
 
+[AmberComponents](AmberComponents/) provides an optional catalogue of 78
+electronic constructors. Use `component_spec(:pnp).pins` to inspect the pin
+order or `component(:pnp; pins = (base = b, emitter = e, collector = c))`
+to create a draft by name. The catalogue also supports model selection,
+portable requests and [schematic pin labels](AmberSchematics/README.md#use-component-catalogue-pins).
+
 The core constructors are:
 
 - Passive: `resistor`, `conductance`, `capacitor`, `inductor`.
 - Sources: `voltage_source`, `current_source`, `transconductance`,
   `voltage_controlled_voltage_source`, `current_controlled_current_source`, and
   `current_controlled_voltage_source`.
-- Semiconductor: `diode` with `JunctionDiode`, `npn` with `GummelPoonBJT`, and
+- Semiconductor: `diode` with `JunctionDiode`, `npn`/`pnp` with `GummelPoonBJT`, and
   `nmos`/`pmos` with `Level1MOSFET` or `ChargeBasedMOSFET`.
 - Behavioral: `opamp` with `BehavioralOpAmp`, `analog_switch` with smooth or
   event switch models, and nonlinear `behavioral_current_source` /
@@ -1068,15 +1075,23 @@ analytic behavioral laws:
 | Family | Constructors |
 | --- | --- |
 | Junctions and light sensors | `zener`, `schottky`, `led`, `photodiode`, `solar_cell` |
-| JFETs | `njfet`, `pjfet` |
+| [JFETs and power MOSFETs](docs/phase1_semiconductors.md) | `njfet`, `pjfet`, `power_nmos`, `power_pmos` |
+| [Charge, flux and magnetics](docs/phase1_storage.md) | `charge_capacitor`, `flux_inductor`, `saturable_inductor`, `coupled_inductors` |
+| [Functional networks](AmberComponents/NETWORKS.md) | CMOS logic, current mirrors, differential pairs, logic gates, protection, passive and analog blocks |
+| Switching | `current_controlled_switch`, `hysteretic_comparator` |
+| Lossless propagation | `ideal_transmission_line` |
 | Signal conditioning | `analog_multiplier`, `voltage_limiter`, `comparator`, `voltage_controlled_resistor` |
 | Nonlinear and adjustable resistance | `varistor`, `thermistor`, `potentiometer` |
 | Composite networks | `ideal_transformer`, `bridge_rectifier`, `crystal`, `transmission_line` |
 
-Catalog defaults are illustrative: the comparator is smooth and memoryless
+Voltage and current sources accept `PWL` and `Exponential` waveforms in addition
+to `Step`, `Sine` and `Pulse`. For example, use
+`waveform = PWL([(0s, 0V), (1ms, 1V), (2ms, 0V)])` for a triangular pulse.
+
+Catalog defaults are illustrative. The ordinary `comparator` is smooth and memoryless
 (no delay or hysteresis), the thermistor uses a fixed supplied temperature, and
-the LED models an electrical junction without optical output. The transmission
-line is a lumped pi-section RLGC approximation whose R/L/G/C parameters are total
+the LED models an electrical junction without optical output. The `transmission_line`
+constructor uses a lumped pi-section RLGC approximation whose R/L/G/C parameters are total
 line values. See the [catalog example](Amber/examples/18_device_catalog/circuit.jl)
 and [constructor docstrings](Amber/src/Devices/Catalog.jl) for terminal order and limits.
 
@@ -1334,9 +1349,11 @@ Amber is intentionally transparent about what it does not yet model:
 - Semiconductor models are compact engineering models, not foundry-qualified
   BSIM libraries. The level-1 MOSFET omits subthreshold behavior, a body diode,
   short-channel effects, and substrate networks. `ChargeBasedMOSFET` adds
-  continuous inversion and optional junctions but omits short-channel and
-  non-quasi-static effects; its noise model omits junction shot noise.
-- Temperature support is model-dependent. Device models do not automatically
+  continuous inversion, junction shot noise and optional high-field corrections.
+  See [FET characterization](docs/phase1_semiconductors.md) for bias,
+  temperature, quasi-static limits and the ngspice reference sweep.
+- `self_heated_operating_point` solves the steady heat balance of an isolated
+  charge-based MOSFET at fixed terminal voltages. Circuit analyses do not automatically
   solve self-heating or a thermal network; coupled thermal dynamics can be
   modeled explicitly with behavioral laws.
 - Behavioral op-amps enforce slew and symmetric output-current limits;
@@ -1435,7 +1452,24 @@ These state-only checkpoints retain method and temperature; stepping, sampling,
 tolerances, and failure policy come from the resume call and current transient
 defaults. Pass `adaptive=false, max_step=...` to resume a prescribed-grid study.
 `DistributedLine` / `line_abcd` characterize exact uniform RLGC two-ports in the
-frequency domain; they are not yet transient circuit devices.
+frequency domain.
+
+Use `ideal_transmission_line(input_p, input_n, output_p, output_n;
+impedance = 50Ω, delay = 5ns)` for a lossless line in `transient` and
+`small_signal`. For a shared reference, pass `(input, output, reference)`.
+Both parameters must be finite and positive. DC has unity voltage transfer
+and conserves current. Small-signal propagation multiplies each traveling wave
+by `exp(-im * 2π * frequency * delay)`.
+
+Transient uses constant prehistory derived from the initial state, limits
+internal steps to the shortest line delay, and interpolates accepted wave
+samples independently of `saveat`. Exact event mode propagates prescribed
+Step and Pulse corners through the line. Choose a smaller `max_step` to resolve
+smooth waveforms or transitions between samples. Phase 1 stores wave history
+for the whole run and supports lossless, frequency-independent impedance.
+Checkpoint restart, noise, periodic analyses, transient adjoints, and other
+linearization APIs are outside this model's supported scope. The existing
+`transmission_line` constructor continues to build a lumped RLGC ladder.
 
 `MeasurementSpec` / `assess` retain named measurement outcomes and limits.
 `quasistatic_distortion`, `distortion_harmonics`, and

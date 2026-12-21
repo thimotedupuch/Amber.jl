@@ -11,7 +11,7 @@ using Statistics
 using TOML
 
 export TemperaturePolicy, device_temperature, CompactModelCallback, compact_model_point
-export save_checkpoint, resume_transient, DistributedLine, line_abcd
+export save_checkpoint, resume_transient, DistributedLine, line_abcd, ideal_transmission_line
 export MeasurementSpec, MeasurementAssessment, assess
 export QuasiStaticDistortion, quasistatic_distortion, distortion_harmonics, distortion_intermodulation
 export CompiledTopology, CompiledCircuit, SimulationResult
@@ -45,8 +45,19 @@ export CircuitSerializationError
 export node!, ground!, add!, observe!, observe, compile, check, describe
 export explain, explain_failure
 export circuit_snapshot, serialize_circuit, deserialize_circuit, save_circuit, load_circuit
+export StorageLaw, charge_capacitor, flux_inductor, saturable_inductor, coupled_inductors
 export node, ground, resistor, capacitor, inductor, conductance
-export voltage_source, current_source, diode, npn, nmos, pmos, opamp, analog_switch
+export voltage_source, current_source, diode, npn, pnp, nmos, pmos, opamp, analog_switch
+export logic_and, logic_or, logic_nand, logic_nor
+export logic_xor, logic_xnor, logic_buffer, logic_inverter
+export precision_rectifier, analog_mux, constant_power_load, current_limiter
+export varicap, npn_darlington, pnp_darlington, npn_mirror
+export pnp_mirror, nmos_mirror, pmos_mirror, npn_differential_pair
+export pnp_differential_pair, nmos_differential_pair, pmos_differential_pair, cmos_inverter
+export transmission_gate, wheatstone_bridge, pi_attenuator, t_attenuator
+export ferrite_bead, supercapacitor, battery, bidirectional_tvs
+export three_phase_bridge
+export power_nmos, power_pmos, MillerCapacitance
 export zener, schottky, led, photodiode, solar_cell, njfet, pjfet
 export analog_multiplier, voltage_limiter, comparator, voltage_controlled_resistor
 export varistor, thermistor, potentiometer, ideal_transformer, bridge_rectifier, crystal, transmission_line
@@ -88,11 +99,12 @@ export PeriodicSteadyState, PSSResult, periodic_steady_state, floquet_multiplier
 export provenance, report, validity_report, available_observables
 export result_table
 export compare, peak_to_peak, sampling_metrics, propagation_delay, overshoot
-export Step, Sine, Pulse, ThinFilm, SMD0603, C0G, DebyeBranches
+export current_controlled_switch, hysteretic_comparator
+export Step, Sine, Pulse, PWL, Exponential, ThinFilm, SMD0603, C0G, DebyeBranches
 export ThickFilm, MetalFilm, CarbonFilm, CarbonComposition, MetalFoil, Wirewound
 export SMD0201, SMD0402, SMD0805, SMD1206, SMD1210, SMD2010, SMD2512, Axial, Radial, PassivePackage
 export X7R, X5R, Polypropylene, Polyester, PPS, Mica, AluminumElectrolytic, Tantalum
-export ChargeBasedMOSFET, mosfet_operating_point, terminal_charges
+export ChargeBasedMOSFET, self_heated_operating_point, mosfet_operating_point, terminal_charges
 export JunctionDiode, GummelPoonBJT, Level1MOSFET, BehavioralOpAmp, VoltageControlledSwitch
 export SmoothSwitch, EventSwitch, IdealResistor, IdealCapacitor
 export @circuit
@@ -124,7 +136,10 @@ include("Devices/Passive.jl")
 include("Devices/Semiconductor.jl")
 include("Devices/ChargeBasedMOSFET.jl")
 include("Devices/Behavioral.jl")
+include("Devices/Networks.jl")
 include("Devices/Catalog.jl")
+include("Devices/Miller.jl")
+include("Devices/PowerSemiconductors.jl")
 include("Diagnostics/Diagnostics.jl")
 include("Core/EquationGraph.jl")
 include("Core/ConstitutiveIR.jl")
@@ -150,6 +165,7 @@ include("Core/StructuralSolvePlan.jl")
 include("Solvers/OperatingPoint.jl")
 include("Core/LinearReduction.jl")
 include("Core/DAEStructure.jl")
+include("Solvers/DelayLine.jl")
 include("Solvers/Transient.jl")
 include("Solvers/TransientCheckpoint.jl")
 include("Solvers/PeriodicSteadyState.jl")

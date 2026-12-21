@@ -1,5 +1,7 @@
 """Write a restart state to portable TOML. Resume deliberately restarts integration at order one."""
 function save_checkpoint(path::AbstractString, result::SimulationResult{<:Any,<:Transient})
+    isempty(_delay_ports(result.compiled)) ||
+        throw(AnalysisValidationError("checkpoints do not retain ideal transmission line history"))
     isempty(result.axis) && throw(ArgumentError("cannot checkpoint an empty result"))
     data = Dict("schema" => 1, "time" => last(result.axis),
         "state" => collect(result.values[:, end]),
@@ -23,6 +25,8 @@ function resume_transient(c, path::AbstractString, stop; kwargs...)
     data = TOML.parsefile(path)
     get(data, "schema", 0) == 1 || throw(ArgumentError("unsupported checkpoint schema"))
     cc = compile(c)
+    isempty(_delay_ports(cc)) ||
+        throw(AnalysisValidationError("checkpoints do not retain ideal transmission line history"))
     data["topology"] == string(cc.topology.topology_fingerprint) || throw(ArgumentError("checkpoint topology mismatch"))
     data["parameters"] == string(cc.parameters.fingerprint) || throw(ArgumentError("checkpoint parameter mismatch"))
     result = transient(cc, data["time"] => stop;

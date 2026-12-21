@@ -226,13 +226,14 @@ function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:behavioral_volta
                 _workspace_value(state, q[2index + 2]), 4
         )
         parameters = batch.parameters[device]
-        imposed_voltage = parameters.voltage(controls, t)
+        delayed = mode === :delay_line && parameters.voltage isa DelayLineVoltage
+        imposed_voltage = delayed ? zero(eltype(state)) : parameters.voltage(controls, t)
         current = state[Int(branch)]
         _workspace_add!(residual, q[1], current); _workspace_add!(residual, q[2], -current)
         residual[Int(branch)] += _workspace_value(state, q[1]) -
             _workspace_value(state, q[2]) - imposed_voltage
         nzval === nothing && continue
-        gradient = parameters.gradient(controls, t)
+        gradient = delayed ? (0.0, 0.0, 0.0, 0.0) : parameters.gradient(controls, t)
         length(gradient) == 4 || throw(ArgumentError("behavioral voltage gradient must have four entries"))
         values = (
             one(current), -one(current), one(current), -one(current),
@@ -310,11 +311,12 @@ function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:diode}}, state, 
     return nothing
 end
 
-function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:npn}}, state, derivative, t, α, mode, source_scale, temperature)
+function _assemble_batch!(workspace, batch::Union{PrimitiveBatch{Val{:npn}},PrimitiveBatch{Val{:pnp}}}, state, derivative, t, α, mode, source_scale, temperature)
     residual = workspace.residual; nzval = workspace.jacobian.nzval; thermal_voltage = _thermal_voltage(temperature)
+    polarity = _bjt_polarity(_batch_kind(batch))
     @inbounds for device in _assembly_indices(workspace, batch)
         q = ntuple(index -> batch.terminals[index][device], 3); model = batch.parameters[device].model
-        vc, vb, ve = (_workspace_value(state, q[index]) for index in 1:3)
+        vc, vb, ve = (polarity * _workspace_value(state, q[index]) for index in 1:3)
         forward, forward_slope = _limited_exponential((vb - ve) / thermal_voltage)
         reverse, reverse_slope = _limited_exponential((vb - vc) / thermal_voltage)
         If = model.saturation_current * forward; Ir = model.saturation_current * reverse
@@ -322,8 +324,8 @@ function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:npn}}, state, de
         gr = model.saturation_current * reverse_slope / thermal_voltage
         αf = model.forward_beta / (model.forward_beta + 1); αr = model.reverse_beta / (model.reverse_beta + 1)
         early = 1 + (vc - ve) / model.early_voltage
-        collector = αf * If * early - Ir
-        base = (1 - αf) * If + (1 - αr) * Ir
+        collector = polarity * (αf * If * early - Ir)
+        base = polarity * ((1 - αf) * If + (1 - αr) * Ir)
         _workspace_add!(residual, q[1], collector); _workspace_add!(residual, q[2], base); _workspace_add!(residual, q[3], -collector - base)
         cbe_current = model.cbe_zero_bias * (_workspace_value(derivative, q[2]) - _workspace_value(derivative, q[3]))
         cbc_current = model.cbc_zero_bias * (_workspace_value(derivative, q[2]) - _workspace_value(derivative, q[1]))
@@ -467,7 +469,7 @@ _inplace_batch_supported(::PrimitiveBatch{Val{:vcvs}}) = true
 _inplace_batch_supported(::PrimitiveBatch{Val{:cccs}}) = true
 _inplace_batch_supported(::PrimitiveBatch{Val{:ccvs}}) = true
 _inplace_batch_supported(::PrimitiveBatch{Val{:diode}}) = true
-_inplace_batch_supported(::PrimitiveBatch{Val{:npn}}) = true
+_inplace_batch_supported(::Union{PrimitiveBatch{Val{:npn}},PrimitiveBatch{Val{:pnp}}}) = true
 _inplace_batch_supported(::PrimitiveBatch{Val{:nmos}}) = true
 _inplace_batch_supported(::PrimitiveBatch{Val{:pmos}}) = true
 _inplace_batch_supported(::PrimitiveBatch{Val{:switch}}) = true
@@ -577,3 +579,80 @@ function batch_execution_plan(compiled::CompiledCircuit)
     return (;layout=batches isa Tuple ? :specialized_tuple : :bounded_dispatch,
         batches=length(batches),kernel_types=length(unique(typeof.(batches))))
 end
+
+function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:charge_capacitor}}, state, derivative, t, α, mode, source_scale, temperature)
+    hasproperty(workspace, :static_only) && return nothing
+    matrix = workspace.jacobian.nzval
+    for device in _assembly_indices(workspace, batch)
+        p, n = batch.terminals[1][device], batch.terminals[2][device]
+        voltage = _workspace_value(state, p) - _workspace_value(state, n)
+        rate = _workspace_value(derivative, p) - _workspace_value(derivative, n)
+        iszero(rate) && iszero(α) && continue
+        law = batch.parameters[device].law
+        slope = law.slope(voltage, temperature)
+        tangent = matrix === nothing ? zero(slope) :
+            α * slope + (iszero(rate) ? zero(slope) : rate * law.curvature(voltage, temperature))
+        _stamp_two_terminal!(workspace.residual, matrix, batch, device, slope * rate, tangent)
+    end
+    return nothing
+end
+
+function _stamp_winding!(workspace, batch, device, state, p, n, branch, offset, voltage_drop)
+    current = state[Int(branch)]
+    _workspace_add!(workspace.residual, p, current)
+    _workspace_add!(workspace.residual, n, -current)
+    workspace.residual[Int(branch)] += _workspace_value(state, p) - _workspace_value(state, n) - voltage_drop
+    matrix = workspace.jacobian.nzval
+    for slot in 1:4
+        _workspace_stamp!(matrix, batch.jacobian_slots[offset + slot, device], slot <= 2 ? one(current) : -one(current))
+    end
+    return nothing
+end
+
+function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:flux_inductor}}, state, derivative, t, α, mode, source_scale, temperature)
+    matrix = workspace.jacobian.nzval
+    for device in _assembly_indices(workspace, batch)
+        branch = batch.branch_unknowns[device]
+        current = state[Int(branch)]
+        rate = derivative[Int(branch)]
+        drop = zero(current)
+        if !hasproperty(workspace, :static_only) && !(iszero(rate) && iszero(α))
+            law = batch.parameters[device].law
+            slope = law.slope(current, temperature)
+            drop = slope * rate
+            if matrix !== nothing
+                tangent = α * slope + (iszero(rate) ? zero(slope) : rate * law.curvature(current, temperature))
+                _workspace_stamp!(matrix, batch.jacobian_slots[5, device], -tangent)
+            end
+        end
+        _stamp_winding!(workspace, batch, device, state, batch.terminals[1][device], batch.terminals[2][device], branch, 0, drop)
+    end
+    return nothing
+end
+
+function _winding_inductances(parameters)
+    mutual = _mutual_inductance(parameters)
+    return (parameters.primary, mutual, mutual, parameters.secondary)
+end
+
+function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:coupled_inductors}}, state, derivative, t, α, mode, source_scale, temperature)
+    matrix = workspace.jacobian.nzval
+    for device in _assembly_indices(workspace, batch)
+        primary, secondary = batch.branch_unknowns[device], only(batch.state_unknowns[device])
+        inductances = _winding_inductances(batch.parameters[device])
+        for (winding, branch) in enumerate((primary, secondary))
+            offset = 2 * (winding - 1)
+            drop = inductances[offset + 1] * derivative[Int(primary)] + inductances[offset + 2] * derivative[Int(secondary)]
+            _stamp_winding!(workspace, batch, device, state, batch.terminals[offset + 1][device],
+                batch.terminals[offset + 2][device], branch, 2 * offset, drop)
+        end
+        for (slot, inductance) in enumerate(inductances)
+            _workspace_stamp!(matrix, batch.jacobian_slots[8 + slot, device], -α * inductance)
+        end
+    end
+    return nothing
+end
+
+_inplace_batch_supported(::PrimitiveBatch{Val{:charge_capacitor}}) = true
+_inplace_batch_supported(::PrimitiveBatch{Val{:flux_inductor}}) = true
+_inplace_batch_supported(::PrimitiveBatch{Val{:coupled_inductors}}) = true

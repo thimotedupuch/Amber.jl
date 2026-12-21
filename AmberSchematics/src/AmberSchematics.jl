@@ -46,16 +46,24 @@ const RESISTOR_VARIANTS = (:iec_resistor, :variable_resistor, :zigzag)
 const TWO_PIN_SYMBOLS = (:resistor, :conductance, :capacitor, :inductor, :iec_inductor, :diode,
     :voltage_source, :sine_source, :current_source, :ccvs, :cccs, DIODE_VARIANTS...,
     CAPACITOR_VARIANTS..., RESISTOR_VARIANTS...)
+# Public constructor names that differ from their retained Amber kernel.
+const CATALOG_KERNELS = Dict(
+    :zener => :diode, :led => :diode, :schottky => :diode,
+    :analog_switch => :switch, :transconductance => :vccs,
+    :voltage_controlled_voltage_source => :vcvs,
+    :current_controlled_current_source => :cccs,
+    :current_controlled_voltage_source => :ccvs,
+)
 const NAMED_PINS = Dict(
     :diode => ["A", "K"], :voltage_source => ["+", "−"],
     :current_source => ["+", "−"], :ccvs => ["+", "−"], :cccs => ["+", "−"],
-    :npn => ["C", "B", "E"], :nmos => ["D", "G", "S", "B"],
+    :npn => ["C", "B", "E"], :pnp => ["C", "B", "E"], :nmos => ["D", "G", "S", "B"],
     :pmos => ["D", "G", "S", "B"], :opamp => ["IN+", "IN−", "OUT", "V+", "V−"],
     :switch => ["A", "B", "CTRL+", "CTRL−"],
     :vccs => ["CTRL+", "CTRL−", "OUT+", "OUT−"],
     :vcvs => ["CTRL+", "CTRL−", "OUT+", "OUT−"],
 )
-const MULTI_PIN_SYMBOLS = (MOSFETS..., MOS_VARIANTS..., :npn, :opamp, :switch, :vcvs, :vccs)
+const MULTI_PIN_SYMBOLS = (MOSFETS..., MOS_VARIANTS..., :npn, :pnp, :opamp, :switch, :vcvs, :vccs)
 
 function _select_symbol(kind, requested)
     requested isa Symbol || throw(ArgumentError("symbol overrides must be Symbols"))
@@ -132,11 +140,13 @@ labels while preserving the original names in `connectivity`. Set `instance`
 to a path for a detail view. Set `show_values=true` to print supported device
 values in SI units. `layout=:flow` arranges devices by signal connectivity.
 `autoroute=true` adds short orthogonal routes after manual wires.
+Use `catalog = Dict(:D1 => component_spec(:zener))` to apply AmberComponents
+pin names and the corresponding diode variant to a retained primitive.
 Set `check_wiring=false` to build a draft for `layout_report` even if it has
 geometric conflicts.
 """
 function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Dict(),
-                   wires = Wire[], net_markers = Dict(), symbols = Dict(), columns::Integer = 3,
+                   wires = Wire[], net_markers = Dict(), symbols = Dict(), catalog = Dict(), columns::Integer = 3,
                    devices = nothing, net_aliases = Dict(), instance = nothing,
                    show_values::Bool = false, layout::Symbol = :grid,
                    convention::Symbol = :default, math_labels::Bool = false,
@@ -147,6 +157,7 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
     columns > 0 || throw(ArgumentError("columns must be positive"))
     placements, labels = _keyed(placements), _keyed(labels)
     net_markers, symbols = _keyed(net_markers), _keyed(symbols)
+    catalog = _keyed(catalog)
     scope = _drawing_design(design, instance)
     (; body, nets, ground) = scope
     specs = NamedTuple[]
@@ -158,7 +169,18 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
         pins = get(NAMED_PINS, kind) do
             string.(eachindex(terminals))
         end
-        symbol = _select_symbol(kind, get(symbols, name, _default_symbol(kind, terminals, convention)))
+        default = _default_symbol(kind, terminals, convention)
+        if haskey(catalog, name)
+            descriptor = catalog[name]
+            family = descriptor.kind
+            expected = get(CATALOG_KERNELS, family, family)
+            expected === kind || throw(ArgumentError("catalog component $family does not match $name ($kind)"))
+            pins = collect(string.(descriptor.pins))
+            length(pins) == length(terminals) && allunique(pins) ||
+                throw(ArgumentError("catalog pin mismatch for $name"))
+            family in DIODE_VARIANTS && kind === :diode && (default = family)
+        end
+        symbol = _select_symbol(kind, get(symbols, name, default))
         if symbol in MOS_VARIANTS && terminals[3] != terminals[4]
             throw(ArgumentError("symbol `$symbol` requires source and bulk on the same net for `$name`"))
         end
@@ -176,6 +198,10 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
             end
         end
         push!(specs, (; name, kind, symbol, terminals, pins, label))
+    end
+    for name in keys(catalog)
+        any(spec -> spec.name == name, specs) ||
+            throw(ArgumentError("catalog entry requires a retained primitive at $name"))
     end
     for child in scope.children
         record = design.root.records[Int(child.id)]
@@ -197,7 +223,7 @@ function schematic(design::Amber.CircuitDesign; placements = Dict(), labels = Di
     isempty(specs) && throw(ArgumentError("the circuit has no components to draw"))
     names = Set(spec.name for spec in specs)
     length(names) == length(specs) || throw(ArgumentError("component names must be unique"))
-    for name in union(keys(placements), keys(labels), keys(symbols))
+    for name in union(keys(placements), keys(labels), keys(symbols), keys(catalog))
         name in names || throw(ArgumentError("unknown component `$name`"))
     end
     net_ids = Dict(name => id for (id, name) in nets)
@@ -295,6 +321,7 @@ _vertical(side, x) = ((x, 0.65side), (x, 1.05side))
 const SPECIAL_ANCHORS = Dict(
     :nmos => (_vertical(1, 0.25), _side(-1), _vertical(-1, 0.25), _side(1)),
     :pmos => (_vertical(-1, 0.25), _side(-1), _vertical(1, 0.25), _side(1)),
+    :pnp => (_vertical(1, 0.30), _side(-1), _vertical(-1, 0.30)),
     :npn => (_vertical(1, 0.30), _side(-1), _vertical(-1, 0.30)),
     :opamp => (_side(-1, 0.27), _side(-1, -0.27), _side(1),
                _vertical(1, -0.22), _vertical(-1, -0.22)),
@@ -349,6 +376,14 @@ end
 
 """Return the world coordinate of an Amber terminal's wire anchor."""
 anchor(drawing::Schematic, name, index::Integer) = _terminal(drawing, (string(name), index)).at
+
+"""Return the wire anchor for a pin by its displayed name."""
+function anchor(drawing::Schematic, name, pin::Union{Symbol, AbstractString})
+    component = _component_named(drawing, string(name))
+    index = findfirst(==(string(pin)), component.pins)
+    isnothing(index) && throw(ArgumentError("unknown pin `$pin` on `$name`"))
+    return anchor(drawing, name, index)
+end
 
 """List terminal indices, pin names and Amber nets in deterministic component order."""
 function connectivity(drawing::Schematic)

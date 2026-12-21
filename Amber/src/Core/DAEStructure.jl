@@ -106,6 +106,18 @@ function _dae_waveform_derivative(w::Pulse,time)
     return phase < w.rise && w.rise > 0 ? (w.high-w.low)/w.rise :
         on < phase < on+w.fall && w.fall > 0 ? (w.low-w.high)/w.fall : 0.0
 end
+function _dae_waveform_derivative(w::PWL, time)
+    time in w.times && throw(AnalysisValidationError("initialization at a waveform corner requires an explicit forcing_derivative"))
+    i = _pwl_segment(w, time)
+    return 0 < i < length(w.times) ? _pwl_slope(w, i) : 0.0
+end
+function _dae_waveform_derivative(w::Exponential, time)
+    time in (w.rise_delay, w.fall_delay) &&
+        throw(AnalysisValidationError("initialization at a waveform corner requires an explicit forcing_derivative"))
+    rise = time > w.rise_delay ? exp(-(time - w.rise_delay) / w.rise_tau) / w.rise_tau : 0.0
+    fall = time > w.fall_delay ? exp(-(time - w.fall_delay) / w.fall_tau) / w.fall_tau : 0.0
+    return (w.high - w.low) * (rise - fall)
+end
 _dae_waveform_derivative(w,time)=throw(AnalysisValidationError("provide forcing_derivative for this waveform"))
 function _dae_forcing_derivative(cc,time)
     derivative=zeros(cc.n)

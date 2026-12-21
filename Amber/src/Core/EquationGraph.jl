@@ -33,10 +33,15 @@ const _DEVICE_SPECS = Dict{Symbol, DeviceContract}(
     :voltage_source => _contract(2; branch = true, dc_path = true, noise = true, linear = true, source = true,matrix_fields=(:series_resistance,)), :inductor => _contract(2; branch = true, dc_path = true, linear = true, storage = true,matrix_fields=(:value,)),
     :vccs => _contract(4; linear = true,matrix_fields=(:gm,)), :vcvs => _contract(4; branch = true, dc_path = true, linear = true,matrix_fields=(:gain,)), :cccs => _contract(2; linear = true,matrix_fields=(:gain,)),
     :ccvs => _contract(2; branch = true, dc_path = true, linear = true,matrix_fields=(:transresistance,)), :diode => _contract(2; dc_path = true, noise = true, storage = true, observables = (:voltage, :current, :power, :charge)),
+    :pnp => _contract(3; dc_path = true, noise = true, storage = true),
     :npn => _contract(3; dc_path = true, noise = true, storage = true),
     :nmos => _contract(4; dc_path = true, noise = true, storage = true), :pmos => _contract(4; dc_path = true, noise = true, storage = true),
     :switch => _contract(4; dc_path = true, noise = true),
     :opamp => _contract(5; branch = true, states = [:dominant_pole], dc_path = true, noise = true, storage = true),
+    :charge_capacitor => _contract(2; storage = true, observables = (:voltage, :current, :power, :charge)),
+    :flux_inductor => _contract(2; branch = true, dc_path = true, storage = true),
+    :coupled_inductors => _contract(4; branch = true, states = [:secondary_current], dc_path = true,
+        linear = true, storage = true, matrix_fields = (:primary, :secondary, :coupling)),
     :behavioral_current_source => _contract(10),
     :behavioral_voltage_source => _contract(10; branch = true, dc_path = true),
 )
@@ -51,15 +56,25 @@ struct DeviceStampPlan
 end
 
 function _describe_stamp!(emit, kind::Symbol, q, branch::Int32, states, control::Int32)
-    return if kind in (:resistor, :conductance, :capacitor, :diode)
+    return if kind in (:resistor, :conductance, :capacitor, :charge_capacitor, :diode)
         for row in q[1:2], column in q[1:2]
             emit(row, column)
         end
-    elseif kind in (:voltage_source, :inductor)
+    elseif kind in (:voltage_source, :inductor, :flux_inductor)
         for node in q[1:2]
             emit(node, branch); emit(branch, node)
         end
         emit(branch, branch)
+    elseif kind === :coupled_inductors
+        secondary = only(states)
+        for (pair, winding) in ((q[1:2], branch), (q[3:4], secondary))
+            for node in pair
+                emit(node, winding); emit(winding, node)
+            end
+        end
+        for row in (branch, secondary), column in (branch, secondary)
+            emit(row, column)
+        end
     elseif kind === :vccs
         for row in q[3:4], column in q[1:2]
             emit(row, column)
@@ -78,7 +93,7 @@ function _describe_stamp!(emit, kind::Symbol, q, branch::Int32, states, control:
             emit(node, branch); emit(branch, node)
         end
         emit(branch, control)
-    elseif kind in (:npn, :nmos, :pmos)
+    elseif kind in (:npn, :pnp, :nmos, :pmos)
         for row in q, column in q
             emit(row, column)
         end

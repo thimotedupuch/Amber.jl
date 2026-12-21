@@ -245,11 +245,13 @@ function _symbol!(stroke, conductor, component)
             conductor([(-0.22, side * 0.47), (-0.22, side * 0.65)])
             mark((-0.29, y), side == 1)
         end
-    elseif kind === :npn
+    elseif kind in (:npn, :pnp)
         conductor([(-0.65, 0), (-0.16, 0)])
         stroke([(-0.16, -0.41), (-0.16, 0.41)])
         stroke([(-0.16, 0.18), (0.30, 0.47)])
-        _arrow!(stroke, (-0.16, -0.18), (0.30, -0.47); head = 0.19)
+        emitter = ((-0.16, -0.18), (0.30, -0.47))
+        endpoints = kind === :pnp ? reverse(emitter) : emitter
+        _arrow!(stroke, endpoints...; head = 0.19)
         for side in (-1, 1)
             conductor([(0.30, side * 0.47), (0.30, side * 0.65)])
         end
@@ -528,7 +530,7 @@ function _layout_scene(drawing, palette, compact)
             rotated ? height : _halfheight(component)
         elseif _is_mosfet(component)
             0.51
-        elseif component.symbol in (:npn, :opamp, :vcvs, :vccs)
+        elseif component.symbol in (:npn, :pnp, :opamp, :vcvs, :vccs)
             1.29
         elseif component.symbol === :switch
             0.69

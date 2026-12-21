@@ -609,9 +609,9 @@ function add!(builder::CircuitBuilder, component::PrimitiveDraft; name = string(
         internal = node!(builder, _hidden_name(name, "__series"))
         _add_raw!(builder, resistor(terminals[1], internal; value = parameters.model.series_resistance), _hidden_name(name, "series_resistance"))
         return _add_raw!(builder, _component(:diode, internal, terminals[2]; parameters...), name)
-    elseif kind === :npn&&parameters.model.base_resistance > 0
+    elseif kind in (:npn, :pnp)&&parameters.model.base_resistance > 0
         internal = node!(builder, _hidden_name(name, "__base"))
-        main = _add_raw!(builder, _component(:npn, terminals[1], internal, terminals[3]; parameters...), name)
+        main = _add_raw!(builder, _component(kind, terminals[1], internal, terminals[3]; parameters...), name)
         _add_raw!(builder, resistor(terminals[2], internal; value = parameters.model.base_resistance), _hidden_name(name, "base_resistance"))
         return main
     end
@@ -902,13 +902,24 @@ function _define_subcircuit(f::Function, name::Symbol, port_names::Tuple, defaul
 end
 
 const _HIERARCHY_PRIMITIVES = (
+    :logic_and, :logic_or, :logic_nand, :logic_nor,
+    :logic_xor, :logic_xnor, :logic_buffer, :logic_inverter,
+    :precision_rectifier, :analog_mux, :constant_power_load, :current_limiter,
+    :varicap, :npn_darlington, :pnp_darlington, :npn_mirror,
+    :pnp_mirror, :nmos_mirror, :pmos_mirror, :npn_differential_pair,
+    :pnp_differential_pair, :nmos_differential_pair, :pmos_differential_pair, :cmos_inverter,
+    :transmission_gate, :wheatstone_bridge, :pi_attenuator, :t_attenuator,
+    :ferrite_bead, :supercapacitor, :battery, :bidirectional_tvs,
+    :three_phase_bridge,
     :resistor, :capacitor, :inductor, :conductance, :voltage_source, :current_source,
     :transconductance, :voltage_controlled_voltage_source, :current_controlled_current_source,
-    :current_controlled_voltage_source, :diode, :npn, :nmos, :pmos, :opamp, :analog_switch,
+    :current_controlled_voltage_source, :diode, :npn, :pnp, :nmos, :pmos, :power_nmos, :power_pmos, :opamp, :analog_switch,
     :behavioral_current_source, :behavioral_voltage_source,
+    :current_controlled_switch, :hysteretic_comparator,
+    :charge_capacitor, :flux_inductor, :saturable_inductor, :coupled_inductors,
     :zener, :schottky, :led, :photodiode, :solar_cell, :njfet, :pjfet,
     :analog_multiplier, :voltage_limiter, :comparator, :voltage_controlled_resistor,
-    :varistor, :thermistor, :potentiometer, :ideal_transformer, :bridge_rectifier, :crystal, :transmission_line,
+    :varistor, :thermistor, :potentiometer, :ideal_transformer, :bridge_rectifier, :crystal, :transmission_line, :ideal_transmission_line,
 )
 
 function _template_macro_rewrite(expression, builder)

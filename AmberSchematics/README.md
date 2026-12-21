@@ -204,3 +204,31 @@ julia --project=AmberSchematics AmberSchematics/examples/strongarm.jl figures
 - [Five-stage RC ladder](examples/rc_ladder.jl) builds a repeated circuit and routes its shared return.
 - [CMOS inverter](examples/cmos_inverter.jl) uses four-terminal MOSFET symbols with explicit source-to-body ties.
 - [Symbol library sheet](examples/symbol_library.jl) renders every supported symbol and visual variant.
+
+### Use component catalogue pins
+
+With AmberComponents and AmberSchematics in the same environment, pass
+descriptors by device path. The pin names appear in `connectivity` and can
+be used to address anchors. The circuit still determines terminal order.
+
+```julia
+using Amber, AmberComponents, AmberSchematics
+
+@circuit Clamp() begin
+    input = node()
+    ref = ground()
+    D1 = zener(ref, input; breakdown_voltage = 5.1)
+    R1 = resistor(input, ref; value = 10kΩ)
+end
+
+drawing = schematic(Clamp(); catalog = Dict(
+    :D1 => component_spec(:zener),
+    :R1 => component_spec(:resistor),
+))
+connectivity(drawing)
+```
+
+This opt-in mapping works on retained primitives. A component expanded into
+several primitives requires individual entries for those primitives. Zener,
+LED and Schottky descriptors select the corresponding diode symbol unless
+an explicit `symbols` override takes precedence.

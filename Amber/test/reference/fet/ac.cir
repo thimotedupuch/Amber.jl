@@ -1,0 +1,13 @@
+Generic JFET common-source AC admittance
+vd d 0 3
+vg g 0 -0.5 ac 1
+j1 d g 0 jf
+.model jf njf(vto=-2 beta=250u lambda=.02 is=1e-18 cgs=2p cgd=1p pb=.7)
+.options gmin=1e-18
+.control
+ac dec 1 1k 1g
+set numdgt=14
+wrdata jfet_ac.raw i(vg) i(vd)
+quit
+.endc
+.end

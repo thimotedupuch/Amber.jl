@@ -11,7 +11,7 @@ end
 _parallel_safe(::ResistorBatch) = true
 _parallel_safe(batch::PrimitiveBatch) = _batch_kind(batch) in
     (:resistor,:conductance,:capacitor,:inductor,:vccs,:vcvs,:cccs,:ccvs,
-     :diode,:npn,:nmos,:pmos,:switch,:opamp)
+     :diode,:npn,:pnp,:nmos,:pmos,:switch,:opamp)
 _parallel_safe(::AbstractCompiledBatch) = false
 
 """Build dependency waves preserving serial accumulation order at every slot."""

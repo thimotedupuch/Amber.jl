@@ -131,7 +131,16 @@ function _check_and_compile(design::CircuitDesign;symbolic_cache=nothing,special
                 (terminal(batch, 3, device), terminal(batch, 4, device)) ||
              (terminal(batch, 1, device), terminal(batch, 2, device)) ==
                 (terminal(batch, 4, device), terminal(batch, 3, device)))
-        if contract.dc_path || self_controlled_gm
+        if kind === :coupled_inductors
+            instance_name, device_name = _locator_device_name(design, batch.locators[device])
+            path = isempty(instance_name) ? device_name : string(instance_name, '.', device_name)
+            for (p, n, winding) in ((1, 2, "primary"), (3, 4, "secondary"))
+                a, b = terminal(batch, p, device), terminal(batch, n, device)
+                push!(adjacency[Int(a) + 1], b)
+                push!(adjacency[Int(b) + 1], a)
+                push!(ideal_edges, (a, b, 0.0, string(path, '.', winding)))
+            end
+        elseif contract.dc_path || self_controlled_gm
             indices = kind === :vcvs ? (3, 4) : kind === :opamp ? (3, 4, 5) :
                 kind in (:switch, :behavioral_voltage_source) ? (1, 2) :
                 kind in (:nmos, :pmos) ? (1, 3) : Tuple(1:contract.terminals)
@@ -151,7 +160,7 @@ function _check_and_compile(design::CircuitDesign;symbolic_cache=nothing,special
             instance_name, device_name = _locator_device_name(design, batch.locators[device])
             path = isempty(instance_name) ? device_name : string(instance_name, '.', device_name)
             push!(ideal_edges, (terminal(batch, 1, device), terminal(batch, 2, device), Float64(get(batch.parameters[device], :dc, 0.0)), path))
-        elseif kind === :inductor
+        elseif kind in (:inductor, :flux_inductor)
             instance_name, device_name = _locator_device_name(design, batch.locators[device])
             path = isempty(instance_name) ? device_name : string(instance_name, '.', device_name)
             push!(ideal_edges, (terminal(batch, 1, device), terminal(batch, 2, device), 0.0, path))

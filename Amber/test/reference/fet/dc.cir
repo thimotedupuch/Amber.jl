@@ -1,0 +1,19 @@
+Generic JFET and MOS DC
+vd d 0 0
+vg g 0 0
+vj d dj 0
+vm d dm 0
+j1 dj g 0 jf
+m1 dm g 0 0 mf w=10u l=1u
+.model jf njf(vto=-2 beta=250u lambda=.02 is=1e-18)
+.model mf nmos(level=1 vto=.7 kp=200u lambda=.02)
+.options gmin=1e-18
+.control
+dc vd 0 3 .25 vg -2 0 .5
+set numdgt=14
+wrdata jfet.raw i(vj)
+dc vd 0 3 .25 vg 0 2 .5
+wrdata mos.raw i(vm)
+quit
+.endc
+.end

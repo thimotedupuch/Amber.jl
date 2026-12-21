@@ -121,6 +121,13 @@ function _noise_parent_name(name::Symbol)
     return name
 end
 
+# Average local inversion charge for a square-law gradual channel.
+function _channel_conductance(beta, overdrive, span, lambda)
+    a = max(overdrive, 0)
+    b = max(a - span, 0)
+    return iszero(a) ? 0.0 : (2beta / 3) * (a*a + a*b + b*b) / (a + b) * (1 + lambda * span)
+end
+
 function _device_noise_sources(cc, batch, device, op; temperature = 300.0)
     kind = _batch_kind(batch)
     parameters = batch.parameters[device]
@@ -193,10 +200,10 @@ function _device_noise_sources(cc, batch, device, op; temperature = 300.0)
                 model.flicker_reference_frequency
             )
         )
-    elseif kind === :npn
+    elseif kind in (:npn, :pnp)
         model = parameters[:model]
         collector, base, emitter = terminals
-        vc, vb, ve = _v(op, collector), _v(op, base), _v(op, emitter)
+        vc, vb, ve = _bjt_polarity(kind) .* (_v(op, collector), _v(op, base), _v(op, emitter))
         vt = _thermal_voltage(temperature)
         forward = max(model.saturation_current * exp(clamp((vb - ve) / vt, -80, 40)), 0.0)
         reverse = max(model.saturation_current * exp(clamp((vb - vc) / vt, -80, 40)), 0.0)
@@ -222,6 +229,25 @@ function _device_noise_sources(cc, batch, device, op; temperature = 300.0)
                 model.flicker_reference_frequency
             )
         )
+    elseif kind === :behavioral_current_source && parameters.current isa CatalogLaw &&
+            parameters.current.kind === :jfet
+        law = parameters.current
+        idss, vp, lambda, polarity = law.parameters
+        drain, source = terminals[1:2]
+        vds = _v(op, drain) - _v(op, source)
+        vgs = _v(op, terminals[5]) - _v(op, terminals[6])
+        # Integrate local channel charge over a square-law gradual channel.
+        a = max(polarity * vgs - min(polarity * vds, 0) - vp, 0)
+        beta = 2idss / vp^2
+        gnoise = _channel_conductance(beta, a, abs(vds), lambda)
+        injection = _noise_injection(cc, drain, source)
+        _push_source!(sources, :channel_thermal, owner, :thermal, injection,
+            (f, bias, time) -> 4 * _BOLTZMANN * temperature * gnoise)
+        if length(law.parameters) >= 5 && law.parameters[5] > 0
+            scale = law.parameters[5] * law((vds, vgs), 0.0)^2
+            _push_source!(sources, :channel_flicker, owner, :flicker, injection,
+                (f, bias, time) -> _power_law(scale, 1.0, 1.0, f, 1.0, 1.0))
+        end
     elseif kind in (:nmos, :pmos)
         model = parameters[:model]
         drain, gate, source, bulk = terminals
@@ -230,8 +256,29 @@ function _device_noise_sources(cc, batch, device, op; temperature = 300.0)
             _v(op, source), _v(op, bulk); temperature
         )
         gm = abs(derivatives[2])
-        noise_conductance = model isa ChargeBasedMOSFET ?
-            _charge_mos_evaluate(model, kind, (_v(op, drain), _v(op, gate), _v(op, source), _v(op, bulk)); temperature).thermal_conductance : gm
+        polarity = kind === :nmos ? 1.0 : -1.0
+        voltages = (_v(op, drain), _v(op, gate), _v(op, source), _v(op, bulk))
+        if model isa ChargeBasedMOSFET
+            noise_conductance = _charge_mos_evaluate(model, kind, voltages; temperature, order=Val(0)).thermal_conductance
+            for (terminal, area, label) in ((drain, model.drain_area, :drain_junction),
+                                          (source, model.source_area, :source_junction))
+                saturation = area * model.junction_saturation_current_density * model.multiplicity
+                iszero(saturation) && continue
+                bias = polarity * (_v(op, bulk) - _v(op, terminal))
+                # Sum forward and reverse carrier streams, including equilibrium.
+                streams = 2saturation + _mos_junction_current(bias, saturation, _thermal_voltage(temperature))
+                _push_source!(sources, label, owner, :shot, _noise_injection(cc, bulk, terminal),
+                    (f, point, t) -> 2 * _ELEMENTARY_CHARGE * streams)
+            end
+        else
+            vd, vg, vs, vb = polarity .* voltages
+            low = min(vd, vs)
+            phi = 2model.surface_potential
+            vt = model.threshold_voltage + model.body_effect * (sqrt(max(phi + low - vb, eps(Float64))) - sqrt(phi))
+            # The Level 1 coefficient is normalized to 2/3 in saturation.
+            noise_conductance = 1.5 * _channel_conductance(model.transconductance,
+                vg - low - vt, abs(vd-vs), model.channel_length_modulation)
+        end
         channel_id = Symbol(owner, ".channel_thermal")
         gate_id = Symbol(owner, ".induced_gate")
         group = model.induced_gate_noise_coefficient > 0 ? Symbol(owner, ".channel_gate") : nothing
@@ -613,7 +660,7 @@ function validity_report(result::NoiseResult)
 end
 
 _mos_noise_warning(::Level1MOSFET) = "Level1MOSFET noise excludes body-diode, junction, substrate, and foundry BSIM mechanisms"
-_mos_noise_warning(::ChargeBasedMOSFET) = "ChargeBasedMOSFET uses long-channel charge-based thermal noise and empirical flicker/gate noise; junction shot noise, substrate and foundry-calibrated mechanisms are excluded"
+_mos_noise_warning(::ChargeBasedMOSFET) = "ChargeBasedMOSFET uses long-channel charge-based thermal noise, junction shot noise and empirical flicker/gate noise. Substrate and foundry-calibrated mechanisms are excluded"
 
 _noise_output_unit(result) = result.output.kind === :voltage ? Unitful.V : result.output.kind === :current ? Unitful.A : throw(ArgumentError("unsupported noise observable $(result.output.kind)"))
 

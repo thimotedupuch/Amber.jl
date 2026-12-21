@@ -1,5 +1,10 @@
 diode(a, b; model = JunctionDiode(), kw...) = _component(:diode, a, b; model, kw...)
 npn(c, b, e; model = GummelPoonBJT(), kw...) = _component(:npn, c, b, e; model, kw...)
+"""PNP transistor using the polarity-reversed Gummel–Poon model."""
+pnp(c, b, e; model = GummelPoonBJT()) = _component(:pnp, c, b, e; model)
+
+_bjt_polarity(kind) = kind === :pnp ? -1.0 : 1.0
+
 function _mosfet_component(
         kind, d, g, s, b; model = Level1MOSFET(), width = nothing, length = nothing,
         multiplicity = nothing, drain_area = nothing, source_area = nothing,

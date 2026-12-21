@@ -31,3 +31,29 @@ scaling per device; add external callback stamping with arbitrary terminal/state
 counts and sparse derivatives; characterize a real external compact model;
 qualify limit-region AC/noise, supply currents and saturation recovery. These
 remain work, not completed capabilities.
+
+## Phase 1 sources and switching
+
+- `PWL([(0s, 0V), (1ms, 1V), (2ms, 0V)])` interpolates linearly
+  between time-ordered points and holds the nearest endpoint outside the range.
+  `PWL(times, levels)` also accepts separate collections.
+- `Exponential(low=0V, high=1V, rise_delay=1ms, rise_tau=2ms,
+  fall_delay=5ms, fall_tau=3ms)` adds a delayed exponential rise and subtracts a
+  delayed exponential fall. Omitting `fall_delay` gives a rise only. Both
+  waveforms work with voltage and current sources. Their corners are scheduled
+  by the transient solver. DC analyses use the source's separate `dc` setting.
+- `current_controlled_switch(Sense, a, b; threshold=1mA, ron=1Ω, roff=1MΩ)`
+  uses signed current through a local branch-current primitive such as a
+  zero-volt sensing source. It lowers to an unloaded transresistance sensor and
+  an event switch. The threshold is inclusive and the switch has no hysteresis.
+- `hysteretic_comparator(cp, cn, a, b; lower=0.4V, upper=0.6V,
+  low=0V, high=5V, tau=1μs)` stores a normalized state in an internal
+  capacitor. The output follows this state between its two rails. The state
+  moves toward the selected rail outside the input band and toward the nearer
+  rail inside it. A brief excursion can leave the state in its original basin.
+  Use a transient step small enough to resolve the input excursions and the
+  response time. DC inside the band can have multiple equilibria. The
+  comparator has an ideal output and no explicit output noise model.
+
+Validate the waveform values, serialized circuits, and comparator memory with
+`julia --project=Amber Amber/test/Devices/phase1.jl`.

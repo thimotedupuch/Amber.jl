@@ -46,7 +46,7 @@ function _storage_pair!(workspace, batch, device, nodes, width, a, b, c, state)
     return
 end
 
-function _storage_batch!(workspace, batch::PrimitiveBatch{Val{:npn}}, state, temperature)
+function _storage_batch!(workspace, batch::Union{PrimitiveBatch{Val{:npn}},PrimitiveBatch{Val{:pnp}}}, state, temperature)
     for device in eachindex(batch.parameters)
         nodes = ntuple(j -> batch.terminals[j][device], 3); model = batch.parameters[device].model
         _storage_pair!(workspace, batch, device, nodes, 3, 2, 3, model.cbe_zero_bias, state)
@@ -316,6 +316,44 @@ function _forcing_batches!(residual,batches::AbstractVector{<:AbstractCompiledBa
     context=BatchExecutionContext(residual,args)
     for batch in batches
         _run_batch_forcing!(batch,context)
+    end
+    return nothing
+end
+
+function _storage_batch!(workspace, batch::PrimitiveBatch{Val{:charge_capacitor}}, state, temperature)
+    matrix = workspace.storage_jacobian.nzval
+    for device in eachindex(batch.parameters)
+        p, n = batch.terminals[1][device], batch.terminals[2][device]
+        voltage = _workspace_value(state, p) - _workspace_value(state, n)
+        law = batch.parameters[device].law
+        _stamp_two_terminal!(workspace.storage, matrix, batch, device, law.value(voltage, temperature),
+            matrix === nothing ? zero(voltage) : law.slope(voltage, temperature))
+    end
+    return nothing
+end
+
+function _storage_batch!(workspace, batch::PrimitiveBatch{Val{:flux_inductor}}, state, temperature)
+    matrix = workspace.storage_jacobian.nzval
+    for device in eachindex(batch.parameters)
+        branch = Int(batch.branch_unknowns[device])
+        law = batch.parameters[device].law
+        current = state[branch]
+        workspace.storage[branch] -= law.value(current, temperature)
+        matrix === nothing || _workspace_stamp!(matrix, batch.jacobian_slots[5, device], -law.slope(current, temperature))
+    end
+    return nothing
+end
+
+function _storage_batch!(workspace, batch::PrimitiveBatch{Val{:coupled_inductors}}, state, temperature)
+    matrix = workspace.storage_jacobian.nzval
+    for device in eachindex(batch.parameters)
+        primary, secondary = Int(batch.branch_unknowns[device]), Int(only(batch.state_unknowns[device]))
+        inductances = _winding_inductances(batch.parameters[device])
+        for (slot, (row, column)) in enumerate(((primary, primary), (primary, secondary), (secondary, primary), (secondary, secondary)))
+            inductance = inductances[slot]
+            workspace.storage[row] -= inductance * state[column]
+            _workspace_stamp!(matrix, batch.jacobian_slots[8 + slot, device], -inductance)
+        end
     end
     return nothing
 end

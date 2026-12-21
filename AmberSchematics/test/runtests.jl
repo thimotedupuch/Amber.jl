@@ -250,3 +250,14 @@ end
     @test only(d.components).label == (L"R_{12}", "2.2 kΩ")
     @test isempty(layout_report(d))
 end
+
+@testset "Electronic catalogue metadata" begin
+    spec = (kind = :resistor, pins = (:a, :b))
+    drawing = schematic(Filter(); catalog = Dict(:R => spec))
+    @test anchor(drawing, :R, :a) == anchor(drawing, :R, 1)
+    @test_throws ArgumentError anchor(drawing, :R, :missing)
+    @test [row.pin for row in connectivity(drawing) if row.device == "R"] == ["a", "b"]
+    @test_throws ArgumentError schematic(Filter(); catalog = Dict(:C => spec))
+    @test_throws ArgumentError schematic(Filter(); catalog = Dict(:X => spec))
+    @test_throws ArgumentError schematic(Filter(); catalog = Dict(:R => (kind = :resistor, pins = (:a,))))
+end

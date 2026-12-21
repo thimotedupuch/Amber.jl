@@ -424,8 +424,9 @@ function _compile_hierarchy(design::CircuitDesign;symbolic_cache=nothing,special
             equation_locators[Int(branch)] = batch.locators[device]
         end
         for (device, states) in enumerate(batch.state_unknowns), (state_index, unknown) in enumerate(states)
-            unknown_kinds[Int(unknown)] = DeviceStateUnknown
-            equation_kinds[Int(unknown)] = DynamicStateEquation
+            secondary_winding = _batch_kind(batch) === :coupled_inductors
+            unknown_kinds[Int(unknown)] = secondary_winding ? BranchCurrentUnknown : DeviceStateUnknown
+            equation_kinds[Int(unknown)] = secondary_winding ? VoltageConstraintEquation : DynamicStateEquation
             unknown_locators[Int(unknown)] = batch.locators[device]
             equation_locators[Int(unknown)] = batch.locators[device]
             contract = device_contract(_batch_kind(batch))
@@ -529,7 +530,7 @@ end
 # These effects are expanded into separate primitives by add!, so changing
 # their stored model values cannot update the already compiled circuit.
 _elaborated_model_parameters(::Type{Val{:diode}}) = (:series_resistance,)
-_elaborated_model_parameters(::Type{Val{:npn}}) = (:base_resistance,)
+_elaborated_model_parameters(::Union{Type{Val{:npn}},Type{Val{:pnp}}}) = (:base_resistance,)
 _elaborated_model_parameters(::Type{Val{:switch}}) = (:clock_feedthrough,)
 _elaborated_model_parameters(::Type{Val{:opamp}}) = (:input_capacitance, :input_bias_current)
 _elaborated_model_parameters(::Type) = ()
@@ -564,6 +565,7 @@ function _updated_batch(batch::PrimitiveBatch{K, N, P}, design, parameter, indic
         parameter in _elaborated_model_parameters(K) && throw(TopologyParameterError(path(), parameter))
         parameter in (:control, :control_count) && throw(TopologyParameterError(path(), parameter))
         updated = _primitive_parameter_values(_batch_kind(batch), values[index], parameter, value)
+        K === Val{:coupled_inductors} && _validate_coupled_parameter(parameter, getproperty(updated, parameter))
         model === nothing || _check_model_update(K, model, updated.model, path())
         try
             values[index] = convert(P, updated)

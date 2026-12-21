@@ -8,7 +8,7 @@ Base.showerror(io::IO, error::CircuitSerializationError) = print(io, error.messa
 
 const _SERIALIZABLE_STRUCTS = Dict{String, Any}(
     String(nameof(type)) => type for type in (
-            Step, Sine, Pulse, SIWaveform, _PASSIVE_MODELS..., DebyeBranches,
+            Step, Sine, Pulse, PWL, Exponential, SIWaveform, _PASSIVE_MODELS..., DebyeBranches,
             JunctionDiode, GummelPoonBJT, Level1MOSFET, ChargeBasedMOSFET, BehavioralOpAmp,
             VoltageControlledSwitch, EventSwitch, SmoothSwitch,
             IdealResistor, IdealCapacitor, MatchedGroup, Differential,
@@ -92,9 +92,11 @@ function _decode_value(encoded, nodes, components, depth::Int = 0, max_depth::In
             return type(values[:value])
         elseif type === Differential
             return Differential(values[:positive], values[:negative])
+        elseif type === ChargeBasedMOSFET
+            return ChargeBasedMOSFET(; values[:data]...)
         elseif type in (
                 _PASSIVE_MODELS..., DebyeBranches, JunctionDiode,
-                GummelPoonBJT, Level1MOSFET, ChargeBasedMOSFET, BehavioralOpAmp,
+                GummelPoonBJT, Level1MOSFET, BehavioralOpAmp,
                 VoltageControlledSwitch, EventSwitch, SmoothSwitch,
             )
             return _validate_model_parameters(type(values[:data]))

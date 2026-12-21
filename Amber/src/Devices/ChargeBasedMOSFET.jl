@@ -100,11 +100,20 @@ function _charge_mos_evaluate(model::ChargeBasedMOSFET, kind, voltages; temperat
     threshold = model.threshold_voltage + model.threshold_temperature_coefficient * (temperature - model.reference_temperature)
     mobility = model.mobility * (temperature / model.reference_temperature)^model.mobility_temperature_exponent
     beta = mobility * model.oxide_capacitance * model.width / model.length * model.multiplicity
-    pinch = (vg - vb - threshold) / n
+    # Smooth, symmetric DIBL preserves source/drain interchange at zero bias.
+    span = sqrt((vd - vs)^2 + ut^2) - ut
+    pinch = (vg - vb - threshold + model.dibl * span) / n
     qs = _mos_inversion((pinch - (vs - vb)) / ut)
     qd = _mos_inversion((pinch - (vd - vb)) / ut)
-    channel = polarity * (2n * beta * ut^2) * (qs - qd) * (qs + qd + 1) *
-        (1 + model.channel_length_modulation * (sqrt((vd - vs)^2 + ut^2) - ut))
+    # Mean endpoint inversion sets the vertical field. Use the channel
+    # potential drop from inversion charge, bounded in pinch-off.
+    reduction = 1 + model.mobility_degradation * n * ut * (qs + qd)
+    if model.saturation_velocity > 0
+        field = 2ut * (qs - qd) / model.length
+        reduction = sqrt(reduction^2 + (mobility * field / model.saturation_velocity)^2)
+    end
+    channel = polarity * (2n * beta * ut^2) / reduction * (qs - qd) * (qs + qd + 1) *
+        (1 + model.channel_length_modulation * span)
     scale = -polarity * 2n * model.oxide_capacitance * model.width * model.length * model.multiplicity * ut
     drain_charge = scale * _mos_partition(qs, qd)
     source_charge = scale * _mos_partition(qd, qs)
@@ -139,7 +148,7 @@ function _charge_mos_evaluate(model::ChargeBasedMOSFET, kind, voltages; temperat
     return (;
         currents = Tuple(currents), charges = Tuple(charges), channel,
         source_inversion = _mos_value(qs), drain_inversion = _mos_value(qd),
-        thermal_conductance = mobility * abs(_mos_value(drain_charge) + _mos_value(source_charge)) / model.length^2,
+        thermal_conductance = mobility / _mos_value(reduction) * abs(_mos_value(drain_charge) + _mos_value(source_charge)) / model.length^2,
     )
 end
 
@@ -187,4 +196,43 @@ function mosfet_operating_point(model::ChargeBasedMOSFET, kind, vd, vg, vs, vb; 
         source_inversion = e.source_inversion, drain_inversion = e.drain_inversion,
         temperature = Float64(temperature) * Unitful.K,
     )
+end
+
+"""
+    self_heated_operating_point(model, kind, vd, vg, vs, vb;
+        thermal_resistance, ambient=300, maximum_temperature=500)
+
+Find a DC heat balance for a single voltage-biased intrinsic charge MOS.
+Temperatures are in K and thermal resistance in K/W. Includes DC junction
+losses. Assumes one stable equilibrium inside the specified interval.
+The returned electrical derivatives are isothermal at the solved temperature.
+"""
+function self_heated_operating_point(model::ChargeBasedMOSFET, kind, vd, vg, vs, vb;
+        thermal_resistance, ambient=300.0, maximum_temperature=500.0)
+    r = _si_value(thermal_resistance, Unitful.K / Unitful.W)
+    ta = _si_value(ambient, Unitful.K)
+    limit = _si_value(maximum_temperature, Unitful.K)
+    all(isfinite, (r,ta,limit)) && r >= 0 && 0 < ta < limit ||
+        throw(ArgumentError("require nonnegative thermal resistance and 0 < ambient < maximum_temperature"))
+    v = map(x -> _si_value(x,Unitful.V), (vd,vg,vs,vb))
+    all(isfinite, v) || throw(ArgumentError("terminal voltages must be finite"))
+    function dissipation(t)
+        e = _charge_mos_evaluate(model,kind,v; temperature=t,order=Val(0))
+        watts = sum((v[i]-v[4])*e.currents[i].value for i in 1:3)
+        isfinite(watts) || throw(ArgumentError("nonfinite device power"))
+        return max(0.0, watts)
+    end
+    residual(t) = t - ta - r*dissipation(t)
+    lo, hi = ta, limit
+    if residual(lo) < 0
+        residual(hi) >= 0 || throw(ArgumentError("no bracketed heat balance below maximum_temperature"))
+        for _ in 1:80
+            mid = (lo + hi)/2
+            residual(mid) < 0 ? (lo = mid) : (hi = mid)
+            hi-lo < 1e-8 && break
+        end
+    end
+    abs(residual(lo)) < 1e-6 || throw(ArgumentError("heat balance did not converge"))
+    return (; temperature=lo*Unitful.K, power=dissipation(lo)*Unitful.W,
+        point=mosfet_operating_point(model,kind,v...; temperature=lo))
 end

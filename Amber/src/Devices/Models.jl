@@ -85,6 +85,97 @@ struct Pulse{L,H} <: AbstractWaveform
 end
 Pulse(; low=0.0, high=1.0, frequency=1.0, duty_cycle=0.5, rise=0.0, fall=0.0, delay=0.0) = Pulse(_waveform_levels(low, high)..., Float64(_si_value(frequency, Unitful.Hz)), Float64(_si_value(duty_cycle, Unitful.NoUnits)), Float64(_si_value(rise, Unitful.s)), Float64(_si_value(fall, Unitful.s)), Float64(_si_value(delay, Unitful.s)))
 
+"""
+    PWL(times, levels)
+    PWL(points)
+
+Interpolate linearly between time-level pairs. Times are strictly increasing
+and use seconds or Unitful time quantities. Outside the given times, hold the
+nearest endpoint level. A voltage or current source normalizes levels to SI.
+"""
+struct PWL{T,L} <: AbstractWaveform
+    times::T
+    levels::L
+    function PWL(times, levels)
+        ts = Tuple(Float64(_si_value(t, Unitful.s)) for t in times)
+        ys = Tuple(levels)
+        !isempty(ts) && length(ts) == length(ys) ||
+            throw(ArgumentError("PWL requires equally sized nonempty times and levels"))
+        units = findfirst(y -> y isa Unitful.AbstractQuantity, ys)
+        if units !== nothing
+            unit = Unitful.unit(Unitful.upreferred(ys[units]))
+            ys = map(y -> _si_value(y, unit) * unit, ys)
+        end
+        all(isfinite, ts) && all(isfinite, ys) && all(i -> ts[i-1] < ts[i], 2:length(ts)) ||
+            throw(ArgumentError("PWL requires finite levels and finite, strictly increasing times"))
+        return new{typeof(ts),typeof(ys)}(ts, ys)
+    end
+end
+PWL(; times, levels) = PWL(times, levels)
+PWL(points) = PWL(first.(points), last.(points))
+
+function (w::PWL)(time)
+    t = _si_value(time, Unitful.s)
+    i = _pwl_segment(w, t)
+    i == 0 && return first(w.levels)
+    i == length(w.times) && return last(w.levels)
+    return w.levels[i] + (t - w.times[i]) * _pwl_slope(w, i)
+end
+
+function _pwl_segment(w, time)
+    lo, hi = 0, length(w.times) + 1
+    while lo + 1 < hi
+        mid = (lo + hi) ÷ 2
+        if w.times[mid] <= time
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+_pwl_slope(w, i) = (w.levels[i+1] - w.levels[i]) / (w.times[i+1] - w.times[i])
+
+function _component_parameter(kind, name, w::PWL)
+    name === :waveform || return w
+    units = kind === :voltage_source ? Unitful.V : Unitful.A
+    return PWL(w.times, map(y -> _si_value(y, units), w.levels))
+end
+
+"""
+    Exponential(; low=0.0, high=1.0, rise_delay=0.0, rise_tau=1.0,
+                fall_delay=Inf, fall_tau=1.0)
+
+Start at `low`, then add an exponential rise of amplitude `high - low`
+at `rise_delay`. Subtract a second exponential of the same amplitude
+at `fall_delay`. Delays and time constants are in seconds. Use an infinite
+fall delay for a rise only.
+"""
+struct Exponential{L,H} <: AbstractWaveform
+    low::L
+    high::H
+    rise_delay::Float64
+    rise_tau::Float64
+    fall_delay::Float64
+    fall_tau::Float64
+    function Exponential(; low=0.0, high=1.0, rise_delay=0.0, rise_tau=1.0, fall_delay=Inf, fall_tau=1.0)
+        low, high = _waveform_levels(low, high)
+        rd, rt, fd, ft = map(x -> Float64(_si_value(x, Unitful.s)), (rise_delay, rise_tau, fall_delay, fall_tau))
+        all(isfinite, (low, high, rd, rt, ft)) && 0 <= rd <= fd && rt > 0 && ft > 0 ||
+            throw(ArgumentError("exponential requires finite levels, ordered nonnegative delays and positive finite time constants"))
+        return new{typeof(low),typeof(high)}(low, high, rd, rt, fd, ft)
+    end
+end
+
+function (w::Exponential)(time)
+    t = _si_value(time, Unitful.s)
+    t <= w.rise_delay && return w.low
+    rise = -expm1(-(t - w.rise_delay) / w.rise_tau)
+    fraction = t <= w.fall_delay ? rise :
+        exp(-(t - w.fall_delay) / w.fall_tau) - exp(-(t - w.rise_delay) / w.rise_tau)
+    return w.low + (w.high - w.low) * fraction
+end
+
 function _component_parameter(kind, name, waveform::AbstractWaveform)
     name === :waveform || return waveform
     units = kind === :voltage_source ? Unitful.V : Unitful.A
@@ -197,6 +288,7 @@ for (T, defaults) in (
         (
             :ChargeBasedMOSFET, :(;
                 threshold_voltage = 0.7, slope_factor = 1.3, channel_length_modulation = 0.0,
+                mobility_degradation = 0.0, dibl = 0.0, saturation_velocity = 0.0,
                 mobility = 0.04, oxide_capacitance = 5.0e-3, width = 1.0e-6, length = 1.0e-6,
                 multiplicity = 1.0, reference_temperature = 300.0, threshold_temperature_coefficient = -1.0e-3,
                 mobility_temperature_exponent = -1.5, gate_source_overlap = 0.0, gate_drain_overlap = 0.0,
@@ -355,6 +447,7 @@ function _validate_model_parameters(model::ChargeBasedMOSFET)
     model.slope_factor >= 1 || throw(ArgumentError("slope_factor must be at least one"))
     0 <= model.junction_grading < 1 || throw(ArgumentError("junction_grading must lie in [0, 1)"))
     for name in (
+            :mobility_degradation, :dibl, :saturation_velocity,
             :channel_length_modulation, :gate_source_overlap, :gate_drain_overlap, :gate_bulk_capacitance,
             :drain_area, :source_area, :drain_perimeter, :source_perimeter,
             :junction_capacitance_density, :junction_sidewall_capacitance,

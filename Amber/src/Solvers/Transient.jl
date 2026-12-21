@@ -68,6 +68,11 @@ function _waveform_events(cc, t0, t1)
             waveform = get(parameters, :waveform, nothing)
             if waveform isa Step
                 push!(events, waveform.at); waveform.rise > 0&&push!(events, waveform.at + waveform.rise)
+            elseif waveform isa PWL
+                append!(events, waveform.times)
+            elseif waveform isa Exponential
+                push!(events, waveform.rise_delay)
+                isfinite(waveform.fall_delay) && push!(events, waveform.fall_delay)
             elseif waveform isa Pulse
                 period = inv(waveform.frequency); first_cycle = max(0, floor(Int, (t0 - waveform.delay) / period) - 1); last_cycle = ceil(Int, (t1 - waveform.delay) / period) + 1
                 for cycle in first_cycle:last_cycle
@@ -160,8 +165,11 @@ end
 function _integration_indices(cc)
     indices = findall(!=(BranchCurrentUnknown), cc.topology.layout.kinds)
     for batch in cc.parameters.batches
-        batch isa PrimitiveBatch{Val{:inductor}}||continue
+        _batch_kind(batch) in (:inductor, :flux_inductor, :coupled_inductors)||continue
         append!(indices, Int.(batch.branch_unknowns))
+        if _batch_kind(batch) === :coupled_inductors
+            append!(indices, (Int(only(states)) for states in batch.state_unknowns))
+        end
     end
     return indices
 end
@@ -198,13 +206,25 @@ function _transient(
     temperature = _si_value(temperature, Unitful.K)
     isfinite(temperature)&&temperature > 0||throw(AnalysisValidationError("temperature must be finite and positive"))
     cc = compile(c); workspace = SimulationWorkspace(cc)
+    delay_ports = _delay_ports(cc)
+    has_delay = !isempty(delay_ports)
+    has_delay && step_recorder !== nothing &&
+        throw(AnalysisValidationError("transient adjoints do not support ideal transmission lines"))
+    step_mode = has_delay ? :delay_line : :time
     integration_indices = _integration_indices(cc)
     t0, t1 = Float64(first(p)), Float64(last(p)); span = t1 - t0
     use_adaptive = adaptive
     maximum_step = something(max_step, span / 10)
+    if has_delay
+        maximum_step = min(maximum_step, minimum(port.delay for port in delay_ports))
+    end
     dt = use_adaptive ? min(maximum_step, max(integration.min_step, span / 100)) : maximum_step
     minimum_step = max(integration.min_step, eps(max(abs(t0), abs(t1))) * 32)
     waveform_events = event_mode === :exact ? _waveform_events(cc, t0, t1) : Float64[]
+    source_corners = has_delay ? sort(waveform_events) : Float64[]
+    if has_delay && !isempty(source_corners)
+        waveform_events = _delay_events(source_corners, delay_ports, t1, integration.max_steps)
+    end
     state_switch_events = event_mode === :exact && _has_state_switch_events(cc)
     output_targets = saveat === nothing ? Set{Float64}() : Set(vcat(t0, collect((t0 + saveat):saveat:t1), t1))
     grid = use_adaptive ? Float64[t1] : vcat(collect((t0 + dt):dt:t1), t1)
@@ -217,15 +237,30 @@ function _transient(
     z = _initial_transient_state(cc, initial; temperature, workspace, solver, time=t0)
     recorder === nothing || recorder(t0, copy(z))
     times = Float64[t0]; states = [copy(z)]; orders = Int[0]
+    waves = has_delay ? [map(port -> _outgoing_wave(port, z), delay_ports)] : Vector{Float64}[]
+    left_waves = copy(waves)
+    delay_history_times = Float64[t0]
+    forcing_at(time; left = false) = has_delay ?
+        _delay_forcing(delay_ports, delay_history_times, waves, left_waves, time, cc.n; left) : nothing
     save_sparse = saveat !== nothing
     saved_states = [copy(z)]; saved_indices = Int[1]
     total_iterations = 0; rejected = 0; attempts = 0; restart = true
     accepted_step_sizes = Float64[]; error_estimates = Float64[]; rejected_step_sizes = Float64[]
     failed_steps = Int[]; failed_residuals = Any[]; event_times = Float64[]
     failure_reason = nothing
-    function step(previous, time, h, qhistory; guess = previous, alpha = inv(h))
+    function step(previous, time, h, qhistory; guess = previous, alpha = inv(h), left = false)
+        evaluation_time = time
+        if has_delay && !isempty(source_corners)
+            tolerance = 8eps(abs(time))
+            first_corner = searchsortedfirst(source_corners, time - tolerance)
+            last_corner = searchsortedlast(source_corners, time + tolerance)
+            if first_corner <= last_corner
+                evaluation_time = left ? prevfloat(source_corners[first_corner]) : source_corners[last_corner]
+            end
+        end
         return _newton(
-            cc, guess, previous, time, alpha; storage_history = qhistory,
+            cc, guess, previous, evaluation_time, alpha;
+            storage_history = qhistory, mode = step_mode, forcing = forcing_at(time; left),
             reltol, abstol, maxiters, temperature, workspace,
             voltage_abstol = solver.voltage_abstol, state_abstol = solver.state_abstol,
             line_search_minimum = solver.line_search_minimum, linear_solver = solver.linear_solver
@@ -288,7 +323,8 @@ function _transient(
         use_trapezoidal = method === :trapezoidal&&!restart&&!event
         if use_trapezoidal
             alpha = 2 / h
-            static_previous = copy(_step_residual!(workspace, cc, previous, qprevious, time, 0.0; temperature))
+            static_previous = copy(_step_residual!(workspace, cc, previous, qprevious, time, 0.0; temperature, mode = step_mode))
+            has_delay && (static_previous .-= forcing_at(time))
             qhistory = qprevious - static_previous / alpha
             order = 2
         end
@@ -325,7 +361,8 @@ function _transient(
                 dt = max(minimum_step, h * 0.5); continue
             end
             push!(failed_steps, length(times) + 1)
-            r, _ = _step_residual_jacobian!(workspace, cc, candidate, qhistory, endpoint, alpha; temperature)
+            r, _ = _step_residual_jacobian!(workspace, cc, candidate, qhistory, endpoint, alpha; temperature, mode = step_mode)
+            has_delay && (r .-= forcing_at(endpoint))
             push!(failed_residuals, (row = isempty(r) ? 0 : argmax(abs.(r)), norm = norm(r, Inf)))
             failure_reason = "transient step failed convergence or integration tolerances"; break
         end
@@ -340,6 +377,27 @@ function _transient(
                     failure_reason = "switch charge injection did not converge"; push!(failed_steps, length(times) + 1); break
                 end
             end
+        end
+        if has_delay
+            left_state = candidate
+            if at_corner
+                left_state, it, good = step(previous, endpoint, h, qprevious; guess = candidate, left = true)
+                total_iterations += it
+                if !good
+                    failure_reason = "delay-line left-limit step did not converge"
+                    push!(failed_steps, length(times) + 1)
+                    break
+                end
+            end
+            if midpoint !== nothing
+                push!(delay_history_times, time + h / 2)
+                middle_wave = map(port -> _outgoing_wave(port, midpoint), delay_ports)
+                push!(waves, middle_wave)
+                push!(left_waves, middle_wave)
+            end
+            push!(delay_history_times, endpoint)
+            push!(waves, map(port -> _outgoing_wave(port, candidate), delay_ports))
+            push!(left_waves, map(port -> _outgoing_wave(port, left_state), delay_ports))
         end
         push!(accepted_step_sizes, h); use_adaptive && push!(error_estimates, error)
         event&&push!(event_times, endpoint)

@@ -119,7 +119,8 @@ function small_signal(c, p::Union{Pair, AbstractVector}; points = p isa Abstract
     fs = _small_signal_frequencies(p; points, scale)
     warnings, active = _small_signal_sources(cc, source)
     vals = zeros(ComplexF64, cc.n, length(fs)); Jz, Jd = _static_dynamic_jacobians(cc, op; mode = :dc, temperature); b = ac_excitation(cc; source)
-    Jz, Jd = _small_signal_compact_jacobians(Jz, Jd)
+    delay_ports = _delay_ports(cc)
+    isempty(delay_ports) && ((Jz, Jd) = _small_signal_compact_jacobians(Jz, Jd))
     # Both derivatives share the reduced union pattern: retain any slot that
     # is nonzero in either derivative. Frequency changes values only, so the
     # symbolic analysis remains reusable across the complete sweep.
@@ -127,13 +128,14 @@ function small_signal(c, p::Union{Pair, AbstractVector}; points = p isa Abstract
         cc.n, cc.n, copy(Jz.colptr), copy(Jz.rowval),
         zeros(ComplexF64, length(Jz.nzval))
     )
-    path = automatic_solver ? _small_signal_path(system) : nothing
+    path = automatic_solver && isempty(delay_ports) ? _small_signal_path(system) : nothing
     if path !== nothing
         _small_signal_path_sweep!(vals, fs, system, Jz, Jd, b, path)
     else
         factorization = nothing
         for (j, f) in enumerate(fs)
             @. system.nzval = Jz.nzval + im * 2π * f * Jd.nzval
+            _stamp_delay_ac!(system, delay_ports, f)
             try
                 factorization = factorization === nothing ? _new_factorization(system, solver.linear_solver) :
                     lu!(factorization, system; reuse_symbolic = true)

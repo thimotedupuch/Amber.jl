@@ -172,10 +172,15 @@ end
 function _device_current_si(r, batch, device, name, branch = nothing)
     kind = _batch_kind(batch)
     parameters = batch.parameters[device]
-    if kind === :npn
+    if kind in (:npn, :pnp)
         branch in (nothing, :collector, :base, :emitter)||throw(ArgumentError("BJT current branch must be :collector, :base, or :emitter"))
     elseif kind in (:nmos, :pmos)
         branch in (nothing, :drain, :gate, :source, :bulk)||throw(ArgumentError("MOSFET current branch must be :drain, :gate, :source, or :bulk"))
+    end
+    if kind === :coupled_inductors
+        branch in (nothing, :primary, :secondary) || throw(ArgumentError("winding must be :primary or :secondary"))
+        unknown = branch === :secondary ? only(batch.state_unknowns[device]) : batch.branch_unknowns[device]
+        return _unknown_trace(r, unknown)
     end
     if batch isa PrimitiveBatch && batch.branch_unknowns[device] != 0
         return _unknown_trace(r, batch.branch_unknowns[device])
@@ -186,6 +191,7 @@ function _device_current_si(r, batch, device, name, branch = nothing)
     kind === :conductance&&return (va - vb) .* parameters.value
     kind === :capacitor&&return parameters.value .* _storage_derivative(r, va - vb) .+
         (hasproperty(parameters, :leakage_resistance) ? (va - vb) ./ parameters.leakage_resistance : zero(va))
+    kind === :charge_capacitor&&return _storage_derivative(r, _device_charge_si(r, batch, device, name))
     if kind === :current_source
         if r.analysis isa SmallSignal
             selected = r.analysis.source
@@ -219,13 +225,14 @@ function _device_current_si(r, batch, device, name, branch = nothing)
         conductive = map(value -> _diode_conduction(model, real(value), temperature)[1], voltage_values)
         charges = map(value -> charge(model, real(value); temperature), voltage_values)
         return conductive .+ _storage_derivative(r, charges)
-    elseif kind === :npn
+    elseif kind in (:npn, :pnp)
         vc = terminal(1); vbias = terminal(2); ve = terminal(3); model = parameters.model
         vt = _thermal_voltage(get(r.stats, :temperature, 300.0))
+        polarity = _bjt_polarity(kind)
         αf = model.forward_beta / (model.forward_beta + 1); αr = model.reverse_beta / (model.reverse_beta + 1)
         if r.analysis isa SmallSignal
             bias = r.stats[:operating_point]
-            c, b, e = ntuple(index -> _workspace_value(bias, _batch_terminal(batch, index, device)), 3)
+            c, b, e = ntuple(index -> polarity * _workspace_value(bias, _batch_terminal(batch, index, device)), 3)
             forward, forward_slope = _limited_exponential((b - e) / vt)
             _, reverse_slope = _limited_exponential((b - c) / vt)
             If = model.saturation_current * forward
@@ -238,10 +245,10 @@ function _device_current_si(r, batch, device, name, branch = nothing)
             base = -(1 - αr) * gr .* vc .+
                 ((1 - αf) * gf + (1 - αr) * gr) .* vbias .- (1 - αf) * gf .* ve
         else
-            If = model.saturation_current .* first.(_limited_exponential.((vbias .- ve) ./ vt))
-            Ir = model.saturation_current .* first.(_limited_exponential.((vbias .- vc) ./ vt))
-            collector = αf .* If .* (1 .+ (vc .- ve) ./ model.early_voltage) .- Ir
-            base = (1 - αf) .* If .+ (1 - αr) .* Ir
+            If = model.saturation_current .* first.(_limited_exponential.(polarity .* (vbias .- ve) ./ vt))
+            Ir = model.saturation_current .* first.(_limited_exponential.(polarity .* (vbias .- vc) ./ vt))
+            collector = polarity .* (αf .* If .* (1 .+ polarity .* (vc .- ve) ./ model.early_voltage) .- Ir)
+            base = polarity .* ((1 - αf) .* If .+ (1 - αr) .* Ir)
         end
         ibe = model.cbe_zero_bias .* _storage_derivative(r, vbias - ve)
         ibc = model.cbc_zero_bias .* _storage_derivative(r, vbias - vc)
@@ -344,7 +351,7 @@ end
 function _device_power_si(r, batch, device, name)
     kind = _batch_kind(batch)
     terminal(index) = _unknown_trace(r, _batch_terminal(batch, index, device))
-    if kind === :npn
+    if kind in (:npn, :pnp)
         return (terminal(1) - terminal(3)) .* _device_current_si(r, batch, device, name, :collector) .+
             (terminal(2) - terminal(3)) .* _device_current_si(r, batch, device, name, :base)
     elseif kind in (:nmos, :pmos)
@@ -353,6 +360,10 @@ function _device_power_si(r, batch, device, name)
             (terminal(4) - terminal(3)) .* _device_current_si(r, batch, device, name, :bulk)
     elseif kind in (:vccs, :vcvs)
         return (terminal(3) - terminal(4)) .* _device_current_si(r, batch, device, name)
+    end
+    if kind === :coupled_inductors
+        return (terminal(1) - terminal(2)) .* _device_current_si(r, batch, device, name, :primary) .+
+            (terminal(3) - terminal(4)) .* _device_current_si(r, batch, device, name, :secondary)
     end
     return (terminal(1) - terminal(2)) .* _device_current_si(r, batch, device, name)
 end
@@ -366,6 +377,17 @@ function _device_charge_si(r, batch, device, name)
     kind = _batch_kind(batch)
     voltage_values = _unknown_trace(r, _batch_terminal(batch, 1, device)) - _unknown_trace(r, _batch_terminal(batch, 2, device))
     kind === :capacitor&&return batch.parameters[device].value .* voltage_values
+    if kind === :charge_capacitor
+        law = batch.parameters[device].law
+        temperature = get(r.stats, :temperature, 300.0)
+        if r.analysis isa SmallSignal
+            bias = r.stats[:operating_point]
+            voltage_bias = _workspace_value(bias, _batch_terminal(batch, 1, device)) -
+                _workspace_value(bias, _batch_terminal(batch, 2, device))
+            return law.slope(voltage_bias, temperature) .* voltage_values
+        end
+        return law.value.(voltage_values, temperature)
+    end
     if kind === :diode && r.analysis isa SmallSignal
         bias = r.stats[:operating_point]
         voltage_bias = _workspace_value(bias, _batch_terminal(batch, 1, device)) -
@@ -434,8 +456,8 @@ function region(r::SimulationResult, name::Union{Symbol, String})
     located = _hierarchical_device(r.compiled, name); located === nothing&&throw(_lookup_error(:device, name, _device_names(r.compiled)))
     batch, device = located; kind = _batch_kind(batch)
     terminal(index) = _unknown_trace(r, _batch_terminal(batch, index, device))[1]
-    if kind === :npn
-        vc, vb, ve = terminal(1), terminal(2), terminal(3)
+    if kind in (:npn, :pnp)
+        vc, vb, ve = _bjt_polarity(kind) .* (terminal(1), terminal(2), terminal(3))
         return vb - ve < 0.45 ? Cutoff : vb > vc ? Saturation : ForwardActive
     elseif kind in (:nmos, :pmos)
         polarity = kind === :nmos ? 1.0 : -1.0; vd, vg, vs, vb = polarity .* (terminal(1), terminal(2), terminal(3), terminal(4))

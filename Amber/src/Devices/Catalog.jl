@@ -42,13 +42,33 @@ CatalogGradient(; law) = CatalogGradient(law)
 (g::CatalogGradient)(v, t) = last(_catalog_value_gradient(g.law, v))
 function _catalog_value_gradient(l::CatalogLaw, v)
     p = l.parameters; x = v[1]
-    if l.kind === :multiplier
+    if l.kind in _BINARY_LOGIC || l.kind in _UNARY_LOGIC
+        return _logic_output(l.kind, v, p)
+    elseif l.kind in (:analog_mux, :constant_power_load, :current_limiter, :precision_rectifier)
+        return _signal_block(l.kind, v, p)
+    elseif l.kind === :multiplier
         return p[1] * x * v[2] + p[2], (p[1] * v[2], p[1] * x, 0.0, 0.0)
     elseif l.kind === :limiter || l.kind === :comparator
         low, high, gain, offset = p
         mid = (high + low) / 2; span = (high - low) / 2
         y = tanh(gain * (x - offset) / span)
         return mid + span * y, (gain * (1 - y * y), 0.0, 0.0, 0.0)
+    elseif l.kind === :schmitt_storage
+        lower, upper = p
+        state = v[2]
+        if x >= upper
+            target, slope = 1.0, 0.0
+        elseif x <= lower
+            target, slope = 0.0, 0.0
+        else
+            bounded = clamp(state, 0.0, 1.0)
+            target = bounded^2 * (3 - 2bounded)
+            slope = 6bounded * (1 - bounded)
+        end
+        return -target, (0.0, -slope, 0.0, 0.0)
+    elseif l.kind === :schmitt_output
+        low, high = p
+        return low + (high - low) * x, (high - low, 0.0, 0.0, 0.0)
     elseif l.kind === :vcr
         rmin, rmax, threshold, width = p
         y = tanh((v[2] - threshold) / width)
@@ -127,20 +147,13 @@ function thermistor(a, b; rnom = 1.0e4, beta = 3950.0, temperature = 300.0, nomi
     resistance = rnom * exp(beta * (1 / temperature - 1 / nominal_temperature))
     return resistor(a, b; value = _positive(:resistance, resistance))
 end
-"""N-channel square-law JFET, drain/gate/source; negative pinch-off voltage, no gate junction or noise."""
-function njfet(d, g, s; idss = 1.0e-3, pinch_off = -2.0, channel_length_modulation = 0.0)
-    return _jfet(d, g, s, idss, pinch_off, channel_length_modulation, 1.0)
-end
-"""P-channel square-law JFET; use the same negative normalized pinch-off as `njfet`."""
-function pjfet(d, g, s; idss = 1.0e-3, pinch_off = -2.0, channel_length_modulation = 0.0)
-    return _jfet(d, g, s, idss, pinch_off, channel_length_modulation, -1.0)
-end
-function _jfet(d, g, s, idss, vp, lambda, polarity)
+function _jfet(d, g, s, idss, vp, lambda, polarity, flicker)
+    _nonnegative(:flicker_coefficient, flicker)
     idss = _si_value(idss, Unitful.A)
     vp = _si_value(vp, Unitful.V)
     lambda = _si_value(lambda, inv(Unitful.V))
     _positive(:idss, idss); _positive(:negative_pinch_off, -vp); _nonnegative(:channel_length_modulation, lambda)
-    return _catalog_source(:jfet, ((d, s), (g, s)), d, s, (idss, vp, lambda, polarity))
+    return _catalog_source(:jfet, ((d, s), (g, s)), d, s, (idss, vp, lambda, polarity, flicker))
 end
 """Three-terminal potentiometer (top, wiper, bottom); position is fraction measured from bottom."""
 function potentiometer(top, wiper, bottom; resistance = 1.0e4, position = 0.5)
@@ -174,12 +187,87 @@ function transmission_line(input, output, reference; resistance = 1.0, inductanc
     return _component(:transmission_line, input, output, reference; resistance, inductance, conductance, capacitance, sections)
 end
 
-const _CATALOG_COMPOSITES = (:photodiode, :solar_cell, :potentiometer, :ideal_transformer, :bridge_rectifier, :crystal, :transmission_line)
+struct DelayLineVoltage
+    delay::Float64
+    function DelayLineVoltage(; delay)
+        delay = Float64(_si_value(delay, Unitful.s))
+        isfinite(delay) && delay > 0 || throw(ArgumentError("delay must be finite and positive"))
+        return new(delay)
+    end
+end
+(law::DelayLineVoltage)(v, t) = 2v[1] - v[2]
+
+struct DelayLineGradient end
+(::DelayLineGradient)(v, t) = (2.0, -1.0, 0.0, 0.0)
+
+"""Ideal lossless four-terminal transmission line with characteristic impedance and one-way delay."""
+function ideal_transmission_line(pp, pn, sp, sn; impedance, delay)
+    impedance = Float64(_si_value(impedance, Unitful.Ω))
+    isfinite(impedance) && impedance > 0 || throw(ArgumentError("impedance must be finite and positive"))
+    voltage = DelayLineVoltage(; delay)
+    return _component(:ideal_transmission_line, pp, pn, sp, sn; impedance, delay = voltage.delay)
+end
+ideal_transmission_line(input, output, reference; kwargs...) =
+    ideal_transmission_line(input, reference, output, reference; kwargs...)
+
+"""
+    current_controlled_switch(control, a, b; threshold=1e-3, ron=1.0, roff=1e12)
+
+Use the signed branch current of a voltage-defined primitive in the same scope.
+The switch conducts through `ron` at or above the threshold in amperes and
+through `roff` otherwise. The current sensor adds no load to the control branch.
+"""
+function current_controlled_switch(control, a, b; threshold=1e-3, ron=1.0, roff=1e12)
+    threshold = _si_value(threshold, Unitful.A)
+    ron, roff = map(r -> _si_value(r, Unitful.Ω), (ron, roff))
+    isfinite(threshold) && 0 < ron <= roff < Inf ||
+        throw(ArgumentError("current switch requires a finite threshold and 0 < ron <= roff < Inf"))
+    control isa Union{BuilderPrimitive,Symbol,AbstractString} ||
+        throw(ArgumentError("control must be a branch primitive or its local name"))
+    return _component(:current_controlled_switch, a, b; control, threshold, ron, roff)
+end
+
+"""
+    hysteretic_comparator(cp, cn, a, b; lower=0.4, upper=0.6, low=0.0, high=5.0, tau=1e-6)
+
+Drive the output from a differential input and a stored, normalized state.
+Above the upper threshold the state approaches one, and below the lower
+threshold it approaches zero, with time constant `tau` in seconds.
+Inside the band the state relaxes toward the nearer stored rail.
+"""
+function hysteretic_comparator(cp, cn, a, b; lower=0.4, upper=0.6, low=0.0, high=5.0, tau=1e-6)
+    lower, upper, low, high = map(v -> _si_value(v, Unitful.V), (lower, upper, low, high))
+    tau = _si_value(tau, Unitful.s)
+    all(isfinite, (lower, upper, low, high, tau)) && lower < upper && low < high && tau > 0 ||
+        throw(ArgumentError("comparator requires finite ordered thresholds and rails, and a positive time constant"))
+    return _component(:hysteretic_comparator, cp, cn, a, b; lower, upper, low, high, tau)
+end
+
+const _CATALOG_COMPOSITES = (_NETWORK_KINDS..., :current_controlled_switch, :hysteretic_comparator, :njfet, :pjfet, :power_nmos, :power_pmos, :photodiode, :solar_cell, :potentiometer, :ideal_transformer, :bridge_rectifier, :crystal, :transmission_line, :ideal_transmission_line)
 function _add_catalog!(builder, component, name)
     k = _draft_kind(component); q = component.terminals; p = component.parameters
     add(part, suffix) = add!(builder, part; name = isempty(suffix) ? name : _hidden_name(name, suffix))
     hidden(suffix) = node!(builder, _hidden_name(name, suffix))
-    if k in (:photodiode, :solar_cell)
+    if k in _NETWORK_KINDS
+        return _add_network(k, q, p.config, add, hidden)
+    elseif k === :current_controlled_switch
+        p.control isa BuilderPrimitive && _assert_owned(builder, p.control)
+        control = p.control isa AbstractString ? Symbol(p.control) : p.control
+        sense = hidden("__sense")
+        add(current_controlled_voltage_source(control, sense, q[2]; transresistance = 1.0), "sense")
+        return add(analog_switch(q[1], q[2], sense, q[2];
+            model = EventSwitch(threshold = p.threshold, ron = p.ron, roff = p.roff)), "")
+    elseif k === :hysteretic_comparator
+        state = hidden("__state")
+        add(capacitor(state, q[4]; value = p.tau), "storage")
+        add(conductance(state, q[4]; value = 1.0), "state_conductance")
+        add(_catalog_source(:schmitt_storage, ((q[1], q[2]), (state, q[4])),
+            state, q[4], (p.lower, p.upper)), "state_drive")
+        return add(_catalog_source(:schmitt_output, ((state, q[4]),),
+            q[3], q[4], (p.low, p.high); voltage = true), "")
+    elseif k in (:njfet, :pjfet, :power_nmos, :power_pmos)
+        return _add_power_semiconductor(k, q, p, add, hidden)
+    elseif k in (:photodiode, :solar_cell)
         terminal = q[1]; model = p.model
         if model.series_resistance > 0
             terminal = hidden("__junction")
@@ -206,6 +294,17 @@ function _add_catalog!(builder, component, name)
         add(resistor(q[1], rnode; value = p.motional_resistance), "motional_r")
         add(inductor(rnode, lnode; value = p.motional_inductance), "motional_l")
         add(capacitor(lnode, q[2]; value = p.motional_capacitance), "motional_c")
+    elseif k === :ideal_transmission_line
+        pp, pn, sp, sn = q
+        a, b = hidden("__primary"), hidden("__secondary")
+        # Each hidden source imposes the incoming wave V - Z₀I.
+        # The opposite port's outgoing wave V + Z₀I is therefore 2V minus its hidden voltage.
+        voltage = DelayLineVoltage(; delay = p.delay)
+        gradient = DelayLineGradient()
+        main = add(behavioral_voltage_source(((sp, sn), (b, sn)), a, pn; voltage, gradient), "")
+        add(behavioral_voltage_source(((pp, pn), (a, pn)), b, sn; voltage, gradient), "secondary")
+        add(resistor(pp, a; value = p.impedance), "primary_impedance")
+        add(resistor(sp, b; value = p.impedance), "secondary_impedance")
     elseif k === :transmission_line
         previous = q[1]; main = nothing
         for i in 1:p.sections
@@ -229,3 +328,5 @@ end
 
 _SERIALIZABLE_STRUCTS["CatalogLaw"] = CatalogLaw
 _SERIALIZABLE_STRUCTS["CatalogGradient"] = CatalogGradient
+_SERIALIZABLE_STRUCTS["DelayLineVoltage"] = DelayLineVoltage
+_SERIALIZABLE_STRUCTS["DelayLineGradient"] = DelayLineGradient
