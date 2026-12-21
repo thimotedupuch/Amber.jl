@@ -34,3 +34,13 @@ The layer can be trained on its own or used as part of a larger differentiable
 model. `CircuitLayer` provides the same training interface for circuits with a
 dedicated array simulation kernel. Supported fixed-topology computations can
 also be compiled with the optional Reactant extension.
+
+## Analog blocks
+
+All blocks belong directly to AmberLearning. The series RLC layer is
+`Resonator(dt; R, L, C)` and the signed conductance array is
+`DifferentialCrossbar(plus, minus)`. Use `TeacherReference` for training
+targets. `Reference` denotes an electrical reference.
+
+The remaining block declarations document planned interfaces. They have
+no methods yet. Physical values use SI units unless otherwise specified.

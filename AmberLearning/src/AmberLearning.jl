@@ -8,7 +8,7 @@ array kernel for circuits with a dedicated simulation model.
 Use LuxCore.setup(rng, circuit) to obtain parameters and state. Call
 circuit(x, ps, st) for inference. For software training, initialise opt with
 Optimisers.setup(rule, ps) and carry both ps and opt returned by train_step
-between batches. Use Reference(circuit, teacher) to derive targets from a
+between batches. Use TeacherReference(circuit, teacher) to derive targets from a
 fixed model.
 
 For a differential crossbar, measure=amber_gradient simulates gradient
@@ -28,8 +28,8 @@ module AmberLearning
 
 import Amber, Enzyme, LuxCore, Optimisers, Random
 
-export AmberLayer, amber_gradient, CircuitLayer, components, rlc, amber_circuit, crossbar
-export Reference, compare_reference, mse, loss_gradient, train_step, LocalDescent, local_gradient, PulseWrite
+export AmberLayer, amber_gradient, CircuitLayer, components, amber_circuit
+export TeacherReference, compare_reference, mse, loss_gradient, train_step, LocalDescent, local_gradient, PulseWrite
 export compile_inference, compile_gradient, compile_step
 
 """
@@ -85,6 +85,71 @@ function (m::CircuitLayer)(x, ps, st)
         throw(DimensionMismatch("expected output channels × batch [× time]"))
     return y, st
 end
+
+export Conductance, DifferentialSynapse, Crossbar, PassiveCrossbar, DifferentialCrossbar
+export TransconductanceArray, SparseCrossbar, ProgrammableCrossbar, ResistiveMixer, Bias
+include("blocks/linear.jl")
+
+export DifferentialPair, Rectifier, SaturatingAmplifier, SoftRectifier, Threshold
+export SchmittTrigger, DeadZone, FullWaveRectifier
+include("blocks/activations.jl")
+
+export Integrator, LeakyIntegrator, RCBank, RCCascade, Resonator, ResonatorBank
+export AnalogStateSpace, DiagonalSSM, CascadeSSM, CoupledSSM, ResonantSSM, NonlinearSSM
+export GatedSSM
+include("blocks/dynamics.jl")
+
+export AnalogMultiplier, VoltageControlledConductance, GatedIntegrator, SampleAndHold
+export AnalogGate
+include("blocks/gating.jl")
+
+export AutomaticGainControl, DivisiveNormalization, SoftmaxCurrent, WinnerTakeAll
+export LateralInhibition
+include("blocks/normalization.jl")
+
+export ResistiveGrid, DiffusionLayer, AnalogConv1D, AnalogConv2D, AnalogPooling
+export DifferenceOfGaussians, AnalogGraphLayer
+include("blocks/spatial.jl")
+
+export EquilibriumLayer, HopfieldLayer, EnergyBasedLayer, AssociativeMemory
+include("blocks/equilibrium.jl")
+
+export IntegrateAndFire, LeakyIntegrateAndFire, AdaptiveLIF, ExcitatorySynapse
+export InhibitorySynapse, SynapticFilter, Refractory, SpikeEncoder, SpikeDecoder
+include("blocks/spiking.jl")
+
+export Oscillator, CoupledOscillators, PhaseDetector, SynchronizationLayer, Reservoir
+export RCReservoir, RLCReservoir, NonlinearReservoir, OscillatorReservoir
+include("blocks/oscillators.jl")
+
+export Buffer, Amplifier, Transimpedance, Transconductance, CurrentMirror, VoltageFollower
+export LevelShifter, DifferentialEncoder, DifferentialDecoder, CurrentSum, VoltageSum
+export Splitter, Clamp, BiasNetwork, PowerRail, Reference
+include("blocks/interfaces.jl")
+
+export ThermalNoise
+include("blocks/stochastic.jl")
+
+export Sequential, Parallel, Feedback, Residual, ArrayBlock, Network, compose_electrical
+export compose_functional
+include("composition.jl")
+
+export Port, ports, check_connection, adapters
+include("ports.jl")
+
+export realize, map_parameters, compare_realizations
+include("fidelity.jl")
+
+export LogUniformTimeConstants, BalancedConductances, ConstantTotalConductance, UnityGain
+export CriticalDamping, FrequencySpacing, OperatingPointInit, StableRecurrentInit
+include("initialization.jl")
+
+export PositiveValues, ConductanceBounds, PreferredValues, ProgrammingLevels, CurrentBudget
+export SupplyLimits, SymmetricCouplings, ProgrammingLimits
+include("constraints.jl")
+
+export EnergyPenalty, SettlingTimePenalty, AreaPenalty, SensitivityPenalty
+include("regularization.jl")
 
 include("circuits.jl")
 include("training.jl")

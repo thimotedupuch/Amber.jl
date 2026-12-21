@@ -3,7 +3,7 @@ import Amber
 
 @testset "RLC" begin
     dt = 1e-6
-    m = rlc(dt; trainable=(:L, :C))
+    m = Resonator(dt; trainable=(:L, :C))
     ps, st = LuxCore.setup(Xoshiro(1), m)
     @test keys(ps) == (:L, :C)
     @test components(m, ps).R == [100.]
@@ -20,7 +20,7 @@ import Amber
         end
         @test only(result.gradient[k]) ≈ (perturbed(1e-5)-perturbed(-1e-5))/2e-5 rtol=1e-6
     end
-    teacher = Reference(m, m, (; L=[0.1], C=[0.2]), st)
+    teacher = TeacherReference(m, m, (; L=[0.1], C=[0.2]), st)
     initial = compare_reference(teacher, ps, x).loss
     opt = Optimisers.setup(Adam(0.02), ps)
     fitted = ps
@@ -30,13 +30,13 @@ import Amber
     end
     @test compare_reference(teacher, fitted, x).loss < initial / 100
     @test components(m, fitted).R == [100.]
-    @test_throws ArgumentError rlc(dt; trainable=(:Z,))
-    @test_throws ArgumentError rlc(dt; L=-1)
+    @test_throws ArgumentError Resonator(dt; trainable=(:Z,))
+    @test_throws ArgumentError Resonator(dt; L=-1)
     @test_throws DimensionMismatch m(ones(2, 2, 1), ps, st)
 end
 
 @testset "Local and software training" begin
-    m = crossbar([0.002 0.001], [0.001 0.002]; trainable=(:plus,))
+    m = DifferentialCrossbar([0.002 0.001], [0.001 0.002]; trainable=(:plus,))
     ps, st = LuxCore.setup(Xoshiro(2), m)
     x = [1. 0. 1.; 0. 1. -1.]
     y = [0.5 -0.2] * x
@@ -59,7 +59,7 @@ end
 
 @testset "Amber transient" begin
     dt = 1e-7
-    m = rlc(dt)
+    m = Resonator(dt)
     ps = (; C=[log(1.2)])
     wave = Amber.Sine(; frequency=2000., amplitude=1.)
     circuit = amber_circuit(m, ps, wave)
@@ -77,7 +77,7 @@ end
     m = CircuitLayer(simulate, nominal; inputs=(:u, :v), outputs=(:z,), trainable=(:c,))
     ps, st = LuxCore.setup(Xoshiro(3), m)
     x = [1. 0. 1.; 0. 1. -1.]
-    ref = Reference(m, x -> [0.8 -0.5] * tanh.((nominal.a - nominal.b) * x))
+    ref = TeacherReference(m, x -> [0.8 -0.5] * tanh.((nominal.a - nominal.b) * x))
     start = compare_reference(ref, ps, x)
     opt = Optimisers.setup(Adam(0.03), ps)
     for _ in 1:100
@@ -86,11 +86,11 @@ end
     end
     @test compare_reference(ref, ps, x).loss < start.loss / 100
     @test components(m, ps).a == nominal.a
-    @test compare_reference(Reference(m, m, ps, st), ps, x).loss == 0
+    @test compare_reference(TeacherReference(m, m, ps, st), ps, x).loss == 0
 end
 
 @testset "Gradient voltages" begin
-    m = crossbar([0.002 0.001; 0.001 0.003], fill(0.001, 2, 2))
+    m = DifferentialCrossbar([0.002 0.001; 0.001 0.003], fill(0.001, 2, 2))
     ps = (plus=zeros(2,2), minus=zeros(2,2))
     x = [0.2 0.1; 0.4 -0.5]
     y = [0.1 0.3; 0.2 0.4]

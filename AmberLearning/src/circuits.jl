@@ -3,7 +3,7 @@ struct SeriesRLC{T}
 end
 
 """Series R, L and grounded C. Drive in volts, read capacitor voltage at step ends."""
-function rlc(dt::T; R=100, L=1e-3, C=1e-6, trainable=(:C,)) where {T<:AbstractFloat}
+function Resonator(dt::T; R=100, L=1e-3, C=1e-6, trainable=(:C,)) where {T<:AbstractFloat}
     isfinite(dt) && dt > 0 || throw(ArgumentError("expected a positive time step"))
     return CircuitLayer(SeriesRLC(dt), (; R=T[R], L=T[L], C=T[C]);
         inputs=(:vin,), outputs=(:vout,), trainable)
@@ -38,22 +38,22 @@ function amber_circuit(m::CircuitLayer{<:SeriesRLC}, ps, waveform)
     return Amber.finish(b)
 end
 
-struct DifferentialPair{T}
+struct DifferentialCrossbarKernel{T}
     resistance::T
 end
 
 """Differential conductance matrices (S) with a transimpedance readout (Ω)."""
-function crossbar(plus::AbstractMatrix{T}, minus::AbstractMatrix{T};
+function DifferentialCrossbar(plus::AbstractMatrix{T}, minus::AbstractMatrix{T};
                   resistance=1000, trainable=(:plus, :minus)) where {T<:AbstractFloat}
     size(plus) == size(minus) || throw(DimensionMismatch("unmatched conductance arrays"))
     r = T(resistance)
     isfinite(r) && r > 0 || throw(ArgumentError("invalid transimpedance"))
     ports(prefix, n) = ntuple(i -> Symbol(prefix, i), n)
-    return CircuitLayer(DifferentialPair(r), (; plus, minus);
+    return CircuitLayer(DifferentialCrossbarKernel(r), (; plus, minus);
         inputs=ports(:vin, size(plus, 2)), outputs=ports(:vout, size(plus, 1)), trainable)
 end
 
-(d::DifferentialPair)(x::AbstractMatrix, p) = (d.resistance .* (p.plus .- p.minus)) * x
+(d::DifferentialCrossbarKernel)(x::AbstractMatrix, p) = (d.resistance .* (p.plus .- p.minus)) * x
 
 _gradient_node(k, i, j) = Symbol(:grad_, k, :_, i, :_, j)
 
@@ -62,7 +62,7 @@ Build a DC crossbar experiment for one input and target. The two
 transconductors per cell drive a common load with opposite polarities.
 Multiplier outputs encode per-example log derivatives in volts.
 """
-function amber_circuit(m::CircuitLayer{<:DifferentialPair}, ps, x::AbstractVector, target::AbstractVector)
+function amber_circuit(m::CircuitLayer{<:DifferentialCrossbarKernel}, ps, x::AbstractVector, target::AbstractVector)
     length(x) == length(m.inputs) && length(target) == length(m.outputs) ||
         throw(DimensionMismatch("one voltage per port required"))
     b = Amber.CircuitBuilder(:Crossbar)
@@ -95,7 +95,7 @@ function amber_circuit(m::CircuitLayer{<:DifferentialPair}, ps, x::AbstractVecto
 end
 
 """Read local multiplier voltages from Amber operating points and average on the host."""
-function amber_gradient(m::CircuitLayer{<:DifferentialPair}, ps, x::AbstractMatrix, target::AbstractMatrix)
+function amber_gradient(m::CircuitLayer{<:DifferentialCrossbarKernel}, ps, x::AbstractMatrix, target::AbstractMatrix)
     size(target) == (length(m.outputs), size(x, 2)) && !isempty(x) ||
         throw(DimensionMismatch("invalid batch"))
     gradient = map(zero, ps)

@@ -1,6 +1,6 @@
 using AmberLearning, Reactant, Test
 Reactant.set_default_backend(isempty(ARGS) ? "cpu" : only(ARGS))
-m = crossbar(Float32[0.002 0.001], Float32[0.001 0.002])
+m = DifferentialCrossbar(Float32[0.002 0.001], Float32[0.001 0.002])
 ps = (; plus=zeros(Float32, 1, 2), minus=zeros(Float32, 1, 2))
 x = randn(Float32, 2, 128)
 y = randn(Float32, 1, 128)
@@ -30,7 +30,7 @@ end
 trained = fit(update, p, opt, a, b)
 @test mse(Array(predict(trained, a)), y) < initial
 
-partial = crossbar(m.nominal.plus, m.nominal.minus; trainable=(:plus,))
+partial = DifferentialCrossbar(m.nominal.plus, m.nominal.minus; trainable=(:plus,))
 selected = (; plus=p.plus)
 partial_grad = compile_gradient(partial, selected, a, b)
 result = partial_grad(selected, a, b)

@@ -18,7 +18,7 @@ function loss_gradient(m, ps, x, target, loss=mse)
 end
 
 """Model local error × input multipliers and integration over a batch for MSE."""
-function local_gradient(m::CircuitLayer{<:DifferentialPair}, ps, x, target)
+function local_gradient(m::CircuitLayer{<:DifferentialCrossbarKernel}, ps, x, target)
     y = first(m(x, ps, (;)))
     loss = mse(y, target)
     g = (2 * m.simulate.resistance / length(y)) .* ((y .- target) * transpose(x))
@@ -72,20 +72,20 @@ function train_step(m, ps, opt, x, target; measure=loss_gradient, write=_ideal)
 end
 
 """Associate a circuit with a fixed teacher x -> target, evaluated outside AD."""
-struct Reference{M,F}
+struct TeacherReference{M,F}
     circuit::M
     teacher::F
 end
 
-function Reference(circuit, teacher, ps, st)
-    return Reference(circuit, x -> first(teacher(x, ps, st)))
+function TeacherReference(circuit, teacher, ps, st)
+    return TeacherReference(circuit, x -> first(teacher(x, ps, st)))
 end
 
-function compare_reference(ref::Reference, ps, x)
+function compare_reference(ref::TeacherReference, ps, x)
     target = ref.teacher(x)
     prediction = first(ref.circuit(x, ps, (;)))
     return (; prediction, target, loss=mse(prediction, target))
 end
 
-train_step(ref::Reference, ps, opt, x; kwargs...) =
+train_step(ref::TeacherReference, ps, opt, x; kwargs...) =
     train_step(ref.circuit, ps, opt, x, ref.teacher(x); kwargs...)
