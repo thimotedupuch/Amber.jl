@@ -1,37 +1,33 @@
 name = "AmberLearning"
 uuid = "c08366a9-ca28-4746-ad63-53d70c605efd"
 authors = ["Amber contributors"]
-version = "0.1.0"
+version = "0.2.0"
 
 [deps]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Amber = "2c7a1e4c-6de2-4e12-9714-7d38608cb52a"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
-LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 LuxCore = "bb33d45b-7691-41d6-9220-0943567d0623"
 Optimisers = "3bd65402-5787-11e9-1adc-39752487f4e2"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
-SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 
 [sources]
 Amber = {path = "../Amber"}
 
 [weakdeps]
-Lux = "b2108857-7c20-44ae-9111-449ecde12c47"
 Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
 
 [extensions]
-AmberLearningLuxExt = "Lux"
 AmberLearningReactantExt = "Reactant"
 
 [compat]
-Amber = "0.1"
-Enzyme = "0.13"
 LinearAlgebra = "1"
-Lux = "1"
-LuxCore = "1"
-Optimisers = "0.4"
-Reactant = "0.2"
-SHA = "0.7, 1"
+Amber = "0.1"
+# Reactant 0.2.318 requires LLVM 9, supported through Enzyme 0.13.220.
+Enzyme = "0.13.220"
+LuxCore = "1.5.5"
+Optimisers = "0.4.14"
+Reactant = "0.2.318"
 Test = "1"
 julia = "1.10.8"
 
@@ -39,4 +35,4 @@ julia = "1.10.8"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "Lux", "Reactant"]
+test = ["Test"]

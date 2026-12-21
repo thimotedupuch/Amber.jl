@@ -164,7 +164,12 @@ function _current_si(r::SimulationResult, name::Union{Symbol, String}, branch = 
         observable.kind === :current||throw(ArgumentError("named observation $(name) is not a current"))
         return _current_si(r, _observable_name(observable.target), branch === nothing ? observable.extra : branch)
     end
-    batch, device = located
+    return _device_current_si(r, located..., name, branch)
+end
+
+# Keep the numerical readout separate from hierarchical name resolution.
+# The same kernels accept a typed trace of solver values for differentiation.
+function _device_current_si(r, batch, device, name, branch = nothing)
     kind = _batch_kind(batch)
     parameters = batch.parameters[device]
     if kind === :npn
@@ -289,7 +294,7 @@ end
 # Use the actual BDF stencil where the full fixed integration grid is retained.
 # Other records (e.g. decimated adaptive output) use a derivative of the saved
 # charge trace; they cannot reconstruct unsaved integration histories.
-function _storage_derivative(r::SimulationResult, values)
+function _storage_derivative(r, values)
     orders = get(r.stats, :bdf_orders, nothing)
     orders === nothing&&return _derivative(r, values)
     length(values) <= 1&&return zero(values)
@@ -310,7 +315,7 @@ function _storage_derivative(r::SimulationResult, values)
     return derivative
 end
 
-function _derivative(r::SimulationResult, values)
+function _derivative(r, values)
     if r.analysis isa SmallSignal
         return im .* 2π .* r.axis .* values
     elseif length(r.axis) == 1
@@ -333,24 +338,32 @@ end
 
 function _power_si(r::SimulationResult, name::Union{Symbol, String})
     located = _hierarchical_device(r.compiled, name); located === nothing&&throw(_lookup_error(:device, name, _device_names(r.compiled)))
-    batch, device = located; kind = _batch_kind(batch)
+    return _device_power_si(r, located..., name)
+end
+
+function _device_power_si(r, batch, device, name)
+    kind = _batch_kind(batch)
     terminal(index) = _unknown_trace(r, _batch_terminal(batch, index, device))
     if kind === :npn
-        return (terminal(1) - terminal(3)) .* _current_si(r, name, :collector) .+
-            (terminal(2) - terminal(3)) .* _current_si(r, name, :base)
+        return (terminal(1) - terminal(3)) .* _device_current_si(r, batch, device, name, :collector) .+
+            (terminal(2) - terminal(3)) .* _device_current_si(r, batch, device, name, :base)
     elseif kind in (:nmos, :pmos)
-        return (terminal(1) - terminal(3)) .* _current_si(r, name, :drain) .+
-            (terminal(2) - terminal(3)) .* _current_si(r, name, :gate) .+
-            (terminal(4) - terminal(3)) .* _current_si(r, name, :bulk)
+        return (terminal(1) - terminal(3)) .* _device_current_si(r, batch, device, name, :drain) .+
+            (terminal(2) - terminal(3)) .* _device_current_si(r, batch, device, name, :gate) .+
+            (terminal(4) - terminal(3)) .* _device_current_si(r, batch, device, name, :bulk)
     elseif kind in (:vccs, :vcvs)
-        return (terminal(3) - terminal(4)) .* _current_si(r, name)
+        return (terminal(3) - terminal(4)) .* _device_current_si(r, batch, device, name)
     end
-    return (terminal(1) - terminal(2)) .* _current_si(r, name)
+    return (terminal(1) - terminal(2)) .* _device_current_si(r, batch, device, name)
 end
 
 function _charge_si(r::SimulationResult, name::Union{Symbol, String})
     located = _hierarchical_device(r.compiled, name); located === nothing&&throw(_lookup_error(:device, name, _device_names(r.compiled)))
-    batch, device = located; kind = _batch_kind(batch)
+    return _device_charge_si(r, located..., name)
+end
+
+function _device_charge_si(r, batch, device, name)
+    kind = _batch_kind(batch)
     voltage_values = _unknown_trace(r, _batch_terminal(batch, 1, device)) - _unknown_trace(r, _batch_terminal(batch, 2, device))
     kind === :capacitor&&return batch.parameters[device].value .* voltage_values
     if kind === :diode && r.analysis isa SmallSignal

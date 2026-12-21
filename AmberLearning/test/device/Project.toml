@@ -1,0 +1,11 @@
+[deps]
+Amber = "2c7a1e4c-6de2-4e12-9714-7d38608cb52a"
+AmberLearning = "c08366a9-ca28-4746-ad63-53d70c605efd"
+Reactant = "3c362404-f566-11ee-1572-e11a4b42c853"
+
+[sources]
+Amber = {path = "../../../Amber"}
+AmberLearning = {path = "../.."}
+
+[compat]
+Reactant = "0.2.318"

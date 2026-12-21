@@ -1,4 +1,6 @@
-function _apply_initial_conditions!(z, cc)
+# The constraint projection is affine. With rates supplied, apply its
+# derivative to a state direction and the prescribed voltage directions.
+function _apply_initial_conditions!(z, cc; rates = nothing)
     # Solve voltage differences as connected constraint graphs. Anchored
     # components retain ground; free components retain their mean voltage.
     edges = [Tuple{Int, Float64}[] for _ in 0:cc.n]
@@ -8,22 +10,24 @@ function _apply_initial_conditions!(z, cc)
         return push!(edges[a + 1], (b, -value))
     end
     has_initial = false
-    for batch in cc.parameters.batches
+    for (index, batch) in enumerate(cc.parameters.batches)
         batch isa PrimitiveBatch{Val{:capacitor}}||continue
         for device in eachindex(batch.parameters)
             p = batch.parameters[device]
             hasproperty(p, :initial_voltage)||continue
             has_initial = true
-            constraint(Int(batch.terminals[1][device]), Int(batch.terminals[2][device]), Float64(p.initial_voltage))
+            constraint(Int(batch.terminals[1][device]), Int(batch.terminals[2][device]), rates === nothing ?
+                Float64(p.initial_voltage) : get(rates, ParameterLocation(index, device, :initial_voltage), 0.0))
         end
     end
     has_initial||return z
-    for batch in cc.parameters.batches
+    for (index, batch) in enumerate(cc.parameters.batches)
         batch isa PrimitiveBatch{Val{:voltage_source}}||continue
         for device in eachindex(batch.parameters)
             p = batch.parameters[device]
             iszero(get(p, :series_resistance, 0.0))||continue
-            constraint(Int(batch.terminals[1][device]), Int(batch.terminals[2][device]), Float64(get(p, :dc, 0.0)))
+            constraint(Int(batch.terminals[1][device]), Int(batch.terminals[2][device]), rates === nothing ?
+                Float64(get(p, :dc, 0.0)) : get(rates, ParameterLocation(index, device, :dc), 0.0))
         end
     end
     visited = falses(cc.n + 1); offsets = zeros(cc.n + 1)
@@ -178,7 +182,7 @@ function _transient(
         c, p::Pair; saveat = nothing, max_step = nothing, method = :bdf2, adaptive = true,
         reltol = nothing, abstol = nothing, maxiters = nothing, initial = nothing, event_mode = :exact,
         temperature = 300.0, solver = SolverOptions(), integration = IntegrationOptions(),
-        failure_policy = :throw, overrides = nothing, recorder = nothing
+        failure_policy = :throw, overrides = nothing, recorder = nothing, step_recorder = nothing
     )
     p = _si_value(first(p), Unitful.s) => _si_value(last(p), Unitful.s)
     saveat = _si_value(saveat, Unitful.s)
@@ -294,6 +298,7 @@ function _transient(
             candidate = full; good = full_good
         end
         good &= full_good
+        midpoint = nothing
         error = 0.0
         if use_adaptive&&good
             if use_bdf2||use_trapezoidal
@@ -310,7 +315,7 @@ function _transient(
                 # At an event keep the bracketed one-step trajectory so that
                 # root location, switching state, and injection agree.
                 if !event
-                    candidate = refined; qhistory = qhalf; alpha = 2 / h
+                    candidate = refined; midpoint = half; qhistory = qhalf; alpha = 2 / h
                 end
             end
         end
@@ -338,6 +343,14 @@ function _transient(
         end
         push!(accepted_step_sizes, h); use_adaptive && push!(error_estimates, error)
         event&&push!(event_times, endpoint)
+        # Discrete adjoints need the accepted stencil, including the hidden
+        # first half of a refined Euler step. Never record rejected trials.
+        if step_recorder !== nothing
+            beta = use_bdf2 ? (1 + ratio) / h : alpha
+            gamma = use_bdf2 ? ratio^2 / ((1 + ratio) * h) : 0.0
+            step_recorder(endpoint, candidate, alpha, beta, gamma, use_trapezoidal,
+                midpoint, crossings, full)
+        end
         z = candidate; recorder === nothing || recorder(endpoint, copy(z))
         push!(times, endpoint); push!(states, copy(z)); push!(orders, order)
         if save_sparse

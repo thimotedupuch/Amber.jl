@@ -1,97 +1,79 @@
-@subcircuit LearningSampleHold(input, output, clock, reference) begin
-    memory = node()
-    Sampler = analog_switch(
-        input, memory, clock, reference;
-        model = SmoothSwitch(ron = 100.0, roff = 1.0e12, transition = 0.02)
-    )
-    Hold = capacitor(memory, reference; value = 10.0e-9)
-    Buffer = voltage_controlled_voltage_source(memory, reference, output, reference)
+# Resolve the path once, outside AD. Keep the exact sampled trace used by
+# Amber, including the derivative stencil for displacement currents.
+struct _Probe{B,K,N,E}
+    index::Int
+    batch::B
+    device::Int
+    kind::K
+    name::N
+    branch::E
 end
 
-"""Zero-volt input clamp and ideal current-to-voltage gain in ohms."""
-struct Transimpedance
-    resistance::Float64
-    function Transimpedance(resistance::Real = 1e3)
-        r = Float64(resistance)
-        _positive(r) || throw(ArgumentError("transresistance must be finite and positive"))
-        return new(r)
+function _readout(result, obs)
+    if !(obs isa Amber.Observable)
+        obs = something(Amber._named_observable(result, obs), Amber.voltage(obs))
     end
-end
-
-"""Clocked 10 nF storage capacitor behind a finite-resistance switch and ideal buffer."""
-struct SampleHold end
-
-"""Series voltage adder. The first input carries the output load current."""
-struct AnalogSum end
-
-ports(::Transimpedance) = (inputs = (:input,), references = (:ground,), outputs = (:output,))
-ports(::SampleHold) = (inputs = (:input, :clock), references = (:ground,), outputs = (:output,))
-ports(::AnalogSum) = (inputs = (:left, :right), references = (:ground,), outputs = (:output,))
-
-# Use the same stamps in standalone blocks and in the audited adjoint, where
-# output nodes and device names are allocated by the routing controller.
-function _stamp!(b, block::Transimpedance, input, output, g, reference, name)
-    probe = add!(b, voltage_source(input, g); name = reference)
-    add!(b, current_controlled_voltage_source(probe, output, g;
-        transresistance = block.resistance); name)
-    return probe
-end
-
-_stamp!(b, ::SampleHold, input, output, clock, g, name) =
-    instance!(b, LearningSampleHold(input, output, clock, g); instance_name = name)
-
-_stamp!(b, ::AnalogSum, left, right, output, g; kwargs...) =
-    add!(b, voltage_controlled_voltage_source(right, g, output, left); kwargs...)
-
-function _block_output!(b, name)
-    output = node!(b, Symbol(name, :_out))
-    Amber.observe!(b, Amber.voltage(output); name)
-    return output
-end
-
-function instantiate!(b::CircuitBuilder, block::Transimpedance; name::Symbol, input, ground)
-    output = _block_output!(b, name)
-    probe = _stamp!(b, block, input, output, ground, Symbol(name, :_zero), name)
-    return (; output, probe)
-end
-
-function instantiate!(b::CircuitBuilder, block::SampleHold; name::Symbol, input, clock, ground)
-    output = _block_output!(b, name)
-    _stamp!(b, block, input, output, clock, ground, name)
-    return (; output)
-end
-
-function instantiate!(b::CircuitBuilder, block::AnalogSum; name::Symbol, left, right, ground)
-    output = _block_output!(b, name)
-    _stamp!(b, block, left, right, output, ground; name)
-    return (; output)
-end
-
-"""
-Gated local integrator. A multiplier gates the input with a 0/1 V clock,
-a transconductor charges a capacitor, and an ideal buffer isolates its load.
-A 1 pS shunt fixes the DC reference. The integrated voltage is proportional
-to the signed input area with gain gm/C in inverse seconds.
-"""
-struct LocalAccumulator
-    gm::Float64
-    capacitance::Float64
-    function LocalAccumulator(; gm::Real = 10e-6, capacitance::Real = 10e-9)
-        all(_positive, Float64.((gm, capacitance))) || throw(ArgumentError("invalid accumulator gm or C"))
-        return new(gm, capacitance)
+    cc = result.compiled
+    if obs.kind in (:voltage, :state)
+        return Amber._linear_output_selector(cc, obs)
     end
+    name = Amber._observable_name(obs.target)
+    i, batch, device = Amber._sensitivity_device(cc, name)
+    return _Probe(i, batch, device, Val(obs.kind), name, obs.extra)
 end
 
-ports(::LocalAccumulator) = (inputs = (:input, :clock), references = (:ground,), outputs = (:output,))
+function _context(result)
+    stats = (; temperature=result.analysis.temperature,
+              bdf_orders=get(result.stats, :bdf_orders, nothing))
+    if result.analysis isa Amber.SmallSignal
+        stats = (; stats..., operating_point=result.stats[:operating_point])
+    end
+    return (; result.axis, result.analysis, stats)
+end
 
-function instantiate!(b::CircuitBuilder, block::LocalAccumulator; name::Symbol, input, clock, ground)
-    output = _block_output!(b, name)
-    gated = node!(b, Symbol(name, :_gated))
-    memory = node!(b, Symbol(name, :_memory))
-    add!(b, analog_multiplier(input, ground, clock, ground, gated, ground); name = Symbol(name, :_gate))
-    add!(b, Amber.transconductance(gated, ground, ground, memory; gm = block.gm); name = Symbol(name, :_gm))
-    add!(b, capacitor(memory, ground; value = block.capacitance); name = Symbol(name, :_C))
-    add!(b, conductance(memory, ground; value = 1e-12); name = Symbol(name, :_leak))
-    _gain!(b, ground, memory, output)
-    return (; output, memory)
+_read(values, ctx, selector::AbstractVector) = vec(transpose(selector) * values)
+_read(values, ctx, probe::_Probe) = _measure((; ctx..., values), probe, probe.batch)
+
+function _measure(r, p, batch)
+    if p.kind isa Val{:current}
+        return Amber._device_current_si(r, batch, p.device, p.name, p.branch)
+    elseif p.kind isa Val{:power}
+        return Amber._device_power_si(r, batch, p.device, p.name)
+    elseif p.kind isa Val{:charge}
+        return Amber._device_charge_si(r, batch, p.device, p.name)
+    end
+    throw(ArgumentError("unsupported Amber observable"))
+end
+
+_measure_loss(values, ctx, probe, weights) = sum(weights .* _read(values, ctx, probe))
+
+function _direct_loss(value, field, values, ctx, probe, weights)
+    updated = _numerical_batch(probe.batch, probe.device, field, value)
+    return real(sum(weights .* _measure((; ctx..., values), probe, updated)))
+end
+
+function _seed_readout!(dz, gradient, metric::AbstractVector, run, directions, weights)
+    dz .+= metric .* transpose(weights)
+end
+
+function _seed_readout!(dz, gradient, probe::_Probe, run, directions, weights)
+    values = run.result.values
+    ctx = _context(run.result)
+    Enzyme.autodiff(Enzyme.set_runtime_activity(Enzyme.Reverse), _measure_loss, Enzyme.Active,
+        Enzyme.Duplicated(values, dz), Enzyme.Const(ctx), Enzyme.Const(probe), Enzyme.Const(weights))
+    _direct!(gradient, probe, run, directions, weights)
+end
+
+function _direct!(gradient, probe, run, directions, weights)
+    values = run.result.values
+    ctx = _context(run.result)
+    # A measured current or charge can depend explicitly on the device
+    # field even if the state trajectory is held fixed.
+    for (j, rates) in enumerate(directions), (loc, rate) in rates
+        loc.batch == probe.index && loc.device == probe.device || continue
+        value = Amber._parameter_at(run.cc.parameters.batches, loc)
+        gradient[j] += only(Enzyme.autodiff(Enzyme.set_runtime_activity(Enzyme.Forward), _direct_loss, Enzyme.Duplicated,
+            Enzyme.Duplicated(value, convert(typeof(value), rate)), Enzyme.Const(Val(loc.field)),
+            Enzyme.Const(values), Enzyme.Const(ctx), Enzyme.Const(probe), Enzyme.Const(weights)))
+    end
 end

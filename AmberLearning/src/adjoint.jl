@@ -1,381 +1,257 @@
-using Amber: CircuitBuilder, node, node!, ground!, add!, finish, instance!, @subcircuit
-using Amber: voltage_source, voltage_controlled_voltage_source, current_controlled_voltage_source
-using Amber: conductance, capacitor, analog_multiplier, voltage_limiter, analog_switch, SmoothSwitch
+_numerical_batch(batch, device, field, value) =
+    Amber._sensitivity_batch(batch, device, field, value)
 
-"""
-A generated Amber circuit plus its control interface, parameter paths, readout
-schedule, and a digest binding the netlist to its readout metadata. Use [`audit`](@ref) to inspect its manifest.
-"""
-struct AdjointCircuit{C, L, P, Y, X}
-    design::Amber.CircuitDesign
-    controls::C
-    layers::L
-    parameter_layout::P
-    output_nodes::Y
-    cotangent_nodes::X
-    phase_duration::Float64
-    manifest_sha256::String
-end
-
-_nodes!(b, name, count) = [node!(b, Symbol(name, :_, i)) for i in 1:count]
-_device_name(layer, name, indices...) = Symbol(:layer_, layer, :_, name, (Symbol(:_, i) for i in indices)...)
-
-function _route!(b, g, a, dest, clock, model)
-    return add!(b, analog_switch(a, dest, clock, g; model))
-end
-
-function _gain!(b, g, input, output; gain = 1.0)
-    return add!(b, voltage_controlled_voltage_source(input, g, output, g; gain))
-end
-
-function _hold!(b, g, signal, held, clock, prefix)
-    for (i, (input, output)) in enumerate(zip(signal, held))
-        _stamp!(b, SampleHold(), input, output, clock, g, Symbol(prefix, :_, i))
+# Amber has already validated and converted these fields to SI. Differentiating
+# the user-facing constructor would also trace its unit dictionary lookups.
+function _numerical_batch(batch::Amber.PrimitiveBatch, device, field::Val{F}, value) where F
+    p = batch.parameters[device]
+    if hasproperty(p, F) || !hasfield(typeof(p.model), :data) ||
+       !(p.model.data isa NamedTuple) || !hasproperty(p.model.data, F)
+        return Amber._sensitivity_batch(batch, device, field, value)
     end
-    return nothing
+    model = typeof(p.model)(merge(p.model.data, NamedTuple{(F,)}((value,))))
+    parameters = copy(batch.parameters)
+    parameters[device] = merge(p, (; model))
+    return typeof(batch)(batch.terminals, parameters, batch.residual_slots, batch.jacobian_slots,
+        batch.branch_unknowns, batch.control_unknowns, batch.state_unknowns, batch.locators)
 end
 
-function _activation!(b, g, ::LinearActivation, signal, output, held, seed, delta)
-    _gain!(b, g, signal, output)
-    return _gain!(b, g, seed, delta)
+# Contract the two parts of the DAE, f(x,t,p) + d q(x,p)/dt = 0, with
+# their cotangents. Only the numerical device field is active in Enzyme.
+function _stamp_product(value, batch, device, field, state, time, mode, temperature, df, dq)
+    updated = _numerical_batch(batch, device, field, value)
+    f, q = zero(state), zero(state)
+    skip = (; nzval=nothing)
+    sink = (; residual=f, storage=q, jacobian=skip, storage_jacobian=skip,
+             device_range=device:device)
+    Amber._assemble_batch!(sink, updated, state, zero(state), time, 0.0, mode, 1.0, temperature)
+    Amber._storage_batch!(sink, updated, state, temperature)
+    return sum(f .* df) + sum(q .* dq)
 end
 
-function _activation!(b, g, ::TanhActivation, signal, output, held, seed, delta)
-    add!(b, voltage_limiter(signal, g, output, g))
-    slope = node!(b)
-    add!(b, analog_multiplier(held, g, held, g, slope, g; gain = -1.0, offset = 1.0))
-    return add!(b, analog_multiplier(slope, g, seed, g, delta, g))
+function _stamp_derivative(value, rate, args...)
+    return only(Enzyme.autodiff(Enzyme.Forward, _stamp_product, Enzyme.Duplicated,
+        Enzyme.Duplicated(value, convert(typeof(value), rate)), map(Enzyme.Const, args)...))
 end
 
-function _crossbar!(b, g, block, p, layer, ports, clocks, reference)
-    columns = _nodes!(b, _device_name(layer, :column), _columns(block))
-    rows = _nodes!(b, _device_name(layer, :row), 2 * block.outputs)
-    deltas = _nodes!(b, _device_name(layer, :delta), block.outputs)
-    readouts = _nodes!(b, _device_name(layer, :tia_out), max(length(rows), length(columns)))
+# A step solves f_i + alpha*q_i - beta*q_prev + gamma*q_older
+# + (trapezoidal ? f_prev : 0) = 0. Midpoints are real solves but never
+# become the older endpoint of the next BDF2 stencil.
+struct _Crossing
+    batch::Int
+    device::Int
+    falling::Bool
+    before_injection::Vector{Float64}
+end
 
-    # Reconfigure a bank of ideal transimpedance amplifiers. Each clamp
-    # connects to a row during forward evaluation and to a column during reverse.
-    for i in eachindex(readouts)
-        sense = node!(b)
-        raw = isfinite(clocks.limit) ? node!(b) : readouts[i]
-        _stamp!(b, Transimpedance(block.transresistance), sense, raw, g,
-            _device_name(layer, :zero_reference, i), _device_name(layer, :tia, i))
-        if isfinite(clocks.limit)
-            add!(b, voltage_limiter(raw, g, readouts[i], g; low = -clocks.limit, high = clocks.limit))
+struct _Step
+    time::Float64
+    state::Vector{Float64}
+    prev::Int
+    older::Int
+    alpha::Float64
+    beta::Float64
+    gamma::Float64
+    trap::Bool
+    crossing::Union{Nothing,_Crossing}
+    midpoint::Bool
+end
+_start(t, z) = _Step(t, z, 0, 0, 0, 0, 0, false, nothing, false)
+
+function _run(cc, a::Amber.OperatingPoint, record)
+    op = Amber._require_converged(Amber.simulate(cc, a), "AmberLayer DC")
+    return op, [_start(0.0, op.values[:,1])]
+end
+
+function _run(cc, a::Amber.Transient, record)
+    steps = [_start(first(a.interval), Float64[])]
+    older = 0
+    function accept(t, z, alpha, beta, gamma, trap, half, crossings, pre)
+        prev = length(steps)
+        if half !== nothing
+            mid = steps[prev].time + (t - steps[prev].time) / 2
+            push!(steps, _Step(mid, copy(half), prev, 0, alpha, alpha, 0, false, nothing, true))
         end
-        i <= length(rows) && _route!(b, g, rows[i], sense, clocks.forward, clocks.routing)
-        i <= length(columns) && _route!(b, g, columns[i], sense, clocks.reverse, clocks.routing)
-    end
-
-    for j in eachindex(columns)
-        drive = j <= block.inputs ? ports.inputs[j] : reference
-        _route!(b, g, drive, columns[j], clocks.forward, clocks.routing)
-        j <= block.inputs && _gain!(b, g, readouts[j], ports.input_cotangents[j])
-    end
-
-    for i in 1:block.outputs
-        positive, negative = 2i - 1, 2i
-        preactivation = node!(b)
-        add!(b, voltage_controlled_voltage_source(readouts[positive], readouts[negative], preactivation, g))
-        _activation!(
-            b, g, block.activation, preactivation, ports.outputs[i],
-            ports.held_outputs[i], ports.output_cotangents[i], deltas[i]
-        )
-
-        inverted = node!(b)
-        _gain!(b, g, deltas[i], inverted; gain = -1.0)
-        _route!(b, g, deltas[i], rows[positive], clocks.reverse, clocks.routing)
-        _route!(b, g, inverted, rows[negative], clocks.reverse, clocks.routing)
-
-        for j in eachindex(columns)
-            add!(
-                b, conductance(columns[j], rows[positive]; value = p.gplus[i, j]);
-                name = _device_name(layer, :Gplus, i, j)
-            )
-            add!(
-                b, conductance(columns[j], rows[negative]; value = p.gminus[i, j]);
-                name = _device_name(layer, :Gminus, i, j)
-            )
-
-            held = j <= block.inputs ? ports.held_inputs[j] : reference
-            grad_plus = node!(b, _device_name(layer, :gradient_plus, i, j))
-            grad_minus = node!(b, _device_name(layer, :gradient_minus, i, j))
-            add!(b, analog_multiplier(held, g, deltas[i], g, grad_plus, g; gain = block.transresistance))
-            _gain!(b, g, grad_plus, grad_minus; gain = -1.0)
+        crossing = if !isempty(crossings)
+            length(crossings) == 1 || throw(ArgumentError("simultaneous switch events have no unique derivative"))
+            batch, device, falling = only(crossings)
+            index = findfirst(b -> b === batch, cc.parameters.batches)
+            _Crossing(index, device, falling, copy(pre))
         end
+        push!(steps, _Step(t, copy(z), length(steps), older, alpha, beta, gamma, trap, crossing, false))
+        older = prev
     end
-    return nothing
+    result = Amber.transient(cc, a.interval; a.saveat, a.max_step, a.method,
+        a.adaptive, a.temperature, a.solver, a.initial, a.event_mode, a.integration,
+        step_recorder=record ? accept : nothing)
+    steps[1] = _start(first(result.axis), result.values[:,1])
+    return result, steps
 end
 
-function _control!(b, controls, g, name, role; dc, waveform = nothing)
-    net = node!(b, name)
-    add!(b, voltage_source(net, g; dc, waveform); name)
-    push!(controls, (; name, role))
-    return net
-end
-
-function _validate_circuit_block(block::DenseCrossbar, p)
-    block.activation isa Union{LinearActivation, TanhActivation} ||
-        throw(ArgumentError("no circuit adjoint rule for $(typeof(block.activation))"))
-    for g in (p.gplus, p.gminus)
-        all(x -> x isa Real && isfinite(Float64(x)) && x >= 0, g) ||
-            throw(ArgumentError("conductances must be finite and nonnegative"))
+function _simulate_batch(m, ps, x::AbstractMatrix, record)
+    size(x, 1) == length(m.inputs) && size(x, 2) > 0 ||
+        throw(DimensionMismatch("expected input fields × nonempty batch"))
+    base = amber_circuit(m, ps)
+    n = size(x, 2)
+    runs = Vector{NamedTuple}(undef, n)
+    _batch_foreach(m, n) do b
+        col = view(x, :, b)
+        cc = Amber.with_parameters(base, (k => v for (k,v) in zip(m.inputs, col))...)
+        result, steps = _run(cc, m.analysis, record)
+        metrics = map(o -> _readout(result, o), m.outputs)
+        ctx = _context(result)
+        traces = map(metric -> _read(result.values, ctx, metric), metrics)
+        runs[b] = (; cc, result, steps, metrics, traces)
     end
-    return nothing
-end
-_validate_circuit_block(block::Sequential, p) = foreach(_validate_circuit_block, block.blocks, p)
-_validate_circuit_block(block::Residual, p) = _validate_circuit_block(block.block, p)
-_has_bias(block::DenseCrossbar) = block.bias
-_has_bias(block::Sequential) = any(_has_bias, block.blocks)
-_has_bias(block::Residual) = _has_bias(block.block)
-
-function _wire!(b, g, block::DenseCrossbar, p, ports, control, shapes)
-    layer = length(shapes) + 1
-    push!(shapes, (; rows = block.outputs, columns = _columns(block), path = block.path, bias = block.bias))
-    _hold!(b, g, ports.outputs, ports.held_outputs, control.sample, _device_name(layer, :sample_output))
-    _crossbar!(b, g, block, p, layer, ports, control, control.bias)
-    return layer
+    axis = first(runs).result.axis
+    all(r -> r.result.axis == axis, runs) ||
+        throw(DimensionMismatch("different simulation grids, specify saveat"))
+    ac = m.analysis isa Amber.SmallSignal
+    y = Array{ac ? ComplexF64 : Float64}(undef, length(m.outputs), n, length(axis))
+    for (b, r) in enumerate(runs), i in eachindex(m.outputs)
+        y[i,b,:] = r.traces[i]
+    end
+    ac && return cat(real.(y), imag.(y); dims=4), runs
+    return m.analysis isa Amber.Transient ? y : dropdims(y; dims=3), runs
 end
 
-_local_nodes!(b, count) = [node!(b) for _ in 1:count]
-
-function _wire!(b, g, block::Sequential, p, ports, control, shapes)
-    inputs, held_inputs = ports.inputs, ports.held_inputs
-    input_cotangents = ports.input_cotangents
-    return ntuple(length(block.blocks)) do i
-        stage = block.blocks[i]
-        last = i == length(block.blocks)
-        outputs = last ? ports.outputs : _local_nodes!(b, _outputs(stage))
-        held_outputs = last ? ports.held_outputs : _local_nodes!(b, _outputs(stage))
-        output_cotangents = last ? ports.output_cotangents : _local_nodes!(b, _outputs(stage))
-        stage_ports = (; inputs, held_inputs, input_cotangents, outputs, held_outputs, output_cotangents)
-        layout = _wire!(b, g, stage, p[i], stage_ports, control, shapes)
-        inputs, held_inputs, input_cotangents = outputs, held_outputs, output_cotangents
-        return layout
+function _accumulate!(gradient, directions, cc, state, time, mode, temperature, df, dq)
+    batches = cc.parameters.batches
+    for (j, rates) in enumerate(directions), (loc, rate) in rates
+        iszero(rate) && continue
+        value = Amber._parameter_at(batches, loc)
+        gradient[j] += _stamp_derivative(value, rate, batches[loc.batch], loc.device,
+            Val(loc.field), state, time, mode, temperature, df, dq)
     end
 end
 
-function _sum!(b, g, a, other, output)
-    for (x, y, z) in zip(a, other, output)
-        _stamp!(b, AnalogSum(), x, y, z, g)
-    end
-    return nothing
-end
-
-function _wire!(b, g, block::Residual, p, ports, control, shapes)
-    width = _outputs(block)
-    branch = merge(
-        ports, (;
-            outputs = _local_nodes!(b, width), held_outputs = _local_nodes!(b, width),
-            input_cotangents = _local_nodes!(b, width),
-        )
-    )
-    layout = _wire!(b, g, block.block, p, branch, control, shapes)
-    _sum!(b, g, ports.inputs, branch.outputs, ports.outputs)
-    _sum!(b, g, ports.held_inputs, branch.held_outputs, ports.held_outputs)
-    _sum!(b, g, ports.output_cotangents, branch.input_cotangents, ports.input_cotangents)
-    return layout
-end
-
-"""
-    generate_adjoint(block, parameters, inputs; cotangent, phase_duration=1e-4)
-    generate_adjoint(block, parameters, inputs; target, phase_duration=1e-4)
-
-Generate one two-phase circuit for a single sample. External controls supply
-the inputs and either an output cotangent or a target. With a target, a
-controlled source computes the output error from the held output voltage.
-Times, voltages and conductances are supplied as real numbers in SI units.
-`switch_resistance` is the routing on-resistance in ohms (default 0.1).
-A finite `amplifier_limit` in volts adds symmetric tanh saturation to each
-TIA during both phases. The readout rule does not compensate for saturation.
-"""
-function generate_adjoint(
-        block::LearningBlock, parameters, inputs::AbstractVector;
-        cotangent = nothing, target = nothing, phase_duration::Real = 1.0e-4,
-        switch_resistance::Real = 0.1, amplifier_limit::Real = Inf,
-    )
-    (cotangent === nothing) != (target === nothing) ||
-        throw(ArgumentError("provide exactly one of cotangent or target"))
-    reference_data = cotangent === nothing ? target : cotangent
-    reference_data isa AbstractVector || throw(ArgumentError("cotangent or target must be a vector"))
-    length(inputs) == _inputs(block) || throw(DimensionMismatch("incorrect number of inputs"))
-    length(reference_data) == _outputs(block) || throw(DimensionMismatch("incorrect number of outputs"))
-    all(x -> x isa Real && isfinite(Float64(x)), inputs) &&
-        all(x -> x isa Real && isfinite(Float64(x)), reference_data) ||
-        throw(ArgumentError("external data must be finite real voltages"))
-    ron, limit = Float64(switch_resistance), Float64(amplifier_limit)
-    0 < ron < 1e9 || throw(ArgumentError("switch resistance must be between 0 and 1 GΩ"))
-    limit > 0 || throw(ArgumentError("amplifier limit must be positive"))
-    routing = SmoothSwitch(; ron, roff = 1e9, transition = 0.02)
-    phase = Float64(phase_duration)
-    isfinite(4phase) && phase > 0 && phase / 100 > 0 ||
-        throw(ArgumentError("phase duration must be finite and positive"))
-
-    _check_shape(block, parameters)
-    _validate_circuit_block(block, parameters)
-
-    b = CircuitBuilder(:LearningAdjoint)
-    g = ground!(b, :gnd)
-    controls = NamedTuple{(:name, :role), Tuple{Symbol, Symbol}}[]
-    ramp = phase / 10
-    forward_clock = _control!(
-        b, controls, g, :forward_clock, :phase; dc = 1.0,
-        waveform = Amber.Step(low = 1.0, high = 0.0, at = 2phase, rise = ramp)
-    )
-    sample_clock = _control!(
-        b, controls, g, :sample_clock, :sample; dc = 1.0,
-        waveform = Amber.Step(low = 1.0, high = 0.0, at = phase, rise = ramp)
-    )
-    reverse_clock = _control!(
-        b, controls, g, :reverse_clock, :phase; dc = 0.0,
-        waveform = Amber.Step(low = 0.0, high = 1.0, at = 3phase, rise = ramp)
-    )
-    reference = _has_bias(block) ?
-        _control!(b, controls, g, :bias_reference, :fixed_reference; dc = 1.0) : g
-    control = (; forward = forward_clock, reverse = reverse_clock, sample = sample_clock, bias = reference, routing, limit)
-
-    external_inputs = [
-        _control!(b, controls, g, Symbol(:input_, i), :input; dc = Float64(x))
-            for (i, x) in enumerate(inputs)
-    ]
-    held_inputs = _nodes!(b, :held_input, length(inputs))
-    _hold!(b, g, external_inputs, held_inputs, sample_clock, :sample_input)
-
-    external_role = cotangent === nothing ? :target : :output_cotangent
-    external_seed = [
-        _control!(b, controls, g, Symbol(external_role, :_, i), external_role; dc = Float64(x))
-            for (i, x) in enumerate(reference_data)
-    ]
-    input_cotangents = _nodes!(b, :input_cotangent, length(inputs))
-    loss_seed = target === nothing ? external_seed : _nodes!(b, :loss_cotangent, length(target))
-    outputs = _nodes!(b, :output, length(reference_data))
-    held_outputs = _nodes!(b, :held_output, length(reference_data))
-    shapes = NamedTuple{(:rows, :columns, :path, :bias), Tuple{Int, Int, Symbol, Bool}}[]
-    ports = (;
-        inputs = external_inputs, held_inputs, input_cotangents, outputs,
-        held_outputs, output_cotangents = loss_seed,
-    )
-    layout = _wire!(b, g, block, parameters, ports, control, shapes)
-
-    if target !== nothing
-        for i in eachindex(external_seed)
-            add!(
-                b, voltage_controlled_voltage_source(held_outputs[i], external_seed[i], loss_seed[i], g);
-                name = Symbol(:error_, i)
-            )
+function _reverse_run(run, a, paths, seed)
+    (; cc, result, steps, metrics) = run
+    directions = map(k -> Amber._sensitivity_parameter_direction(cc, k), paths)
+    gradient = zeros(length(paths))
+    rhs = [zeros(cc.n) for _ in steps]
+    df, dq = map(zero, rhs), map(zero, rhs)
+    times = [s.time for s in steps]
+    blank = zeros(cc.n)
+    moving = any(s -> s.crossing !== nothing, steps)
+    dt = zeros(length(steps))
+    dz = zero(result.values)
+    for (i, metric) in enumerate(metrics)
+        _seed_readout!(dz, gradient, metric, run, directions, seed[i,:])
+        if moving && metric isa _Probe
+            _seed_time!(dt, times, metric, result, seed[i,:])
         end
     end
-
-    design = finish(b)
-    output_nodes = Tuple(Symbol(:output_, i) for i in eachindex(outputs))
-    cotangent_nodes = Tuple(Symbol(:input_cotangent_, i) for i in eachindex(inputs))
-    metadata = (Tuple(controls), Tuple(shapes), layout, output_nodes, cotangent_nodes, phase)
-    netlist_digest = bytes2hex(sha256(Amber.serialize_circuit(design)))
-    return AdjointCircuit(design, metadata..., _manifest_digest(netlist_digest, metadata))
-end
-
-# The metadata consists of immutable tuples, symbols and timing values.
-function _manifest_digest(netlist_digest, metadata)
-    return bytes2hex(sha256(repr((netlist_digest, metadata))))
-end
-
-function _conductance_names(layers)
-    return map(Tuple(enumerate(layers))) do (l, shape)
-        (
-            gplus = [_device_name(l, :Gplus, i, j) for i in 1:shape.rows, j in 1:shape.columns],
-            gminus = [_device_name(l, :Gminus, i, j) for i in 1:shape.rows, j in 1:shape.columns],
-        )
+    for (t, time) in enumerate(result.axis)
+        rhs[searchsortedfirst(times, time)] .+= view(dz, :, t)
     end
+    temp = a.temperature
+    workspace = Amber.SimulationWorkspace(cc)
+    for k in length(steps):-1:1
+        a isa Amber.OperatingPoint && break
+        s = steps[k]
+        g, c = Amber._static_dynamic_jacobians!(workspace, cc, s.state, s.time; temperature=temp)
+        rhs[k] .+= g' * df[k] + c' * dq[k]
+        if k != 1
+            factor = Amber._sensitivity_factor(g + s.alpha * c, a.solver, "singular transient Jacobian")
+            lambda = factor' \ rhs[k]
+            if moving
+                _event_pullback!(dt, dq, gradient, directions, steps, k, cc, a, lambda)
+            end
+            df[k] .-= lambda
+            dq[k] .-= s.alpha .* lambda
+            dq[s.prev] .+= s.beta .* lambda
+            if !iszero(s.gamma)
+                dq[s.older] .-= s.gamma .* lambda
+            end
+            if s.trap
+                df[s.prev] .-= lambda
+            end
+        end
+        if a isa Amber.Transient
+            _accumulate!(gradient, directions, cc, s.state, s.time, :time, temp, df[k], dq[k])
+        end
+    end
+    if a isa Amber.Transient
+        a.initial === nothing || a.initial === :discharged || return gradient
+        # The free-node mean projection is symmetric. Differentiate the
+        # imposed initial voltages separately from the equilibrium solve.
+        for (j, rates) in enumerate(directions)
+            dz = Amber._apply_initial_conditions!(zero(blank), cc; rates)
+            gradient[j] += sum(rhs[1] .* dz)
+        end
+        a.initial === :discharged && return gradient
+        Amber._apply_initial_conditions!(rhs[1], cc; rates=Dict())
+    end
+    bias = first(steps).state
+    if a isa Amber.Transient && any(b -> any(p -> hasproperty(p, :initial_voltage), b.parameters),
+                                     cc.parameters.batches)
+        op = Amber.operating_point(cc; a.solver, a.temperature)
+        bias = Amber._require_converged(op, "AmberLayer initial bias").values[:,1]
+    end
+    _, g = Amber.residual_jacobian(cc, bias, bias, 0.0, 0.0; mode=:dc, temperature=temp)
+    factor = Amber._sensitivity_factor(g, a.solver, "singular operating point Jacobian")
+    lambda = factor' \ rhs[1]
+    _accumulate!(gradient, directions, cc, bias, 0.0, :dc, temp, -lambda, blank)
+    return gradient
 end
 
-function _encoded_parameter(device, name)
-    return only(entry["value"] for entry in device["parameters"]["entries"] if entry["key"] == name)
+"""Differentiate a scalar batch loss through the converged Amber equations."""
+function loss_gradient(m::AmberLayer, ps, x, target, loss=mse)
+    y, runs = _simulate_batch(m, ps, x, true)
+    seed = zero(y)
+    _, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(loss), Enzyme.Active,
+        Enzyme.Duplicated(y, seed), Enzyme.Const(target))
+    gradient = map(zero, ps)
+    _pullback!(gradient, nothing, m, components(m, ps), runs, seed)
+    return (; loss=value, gradient)
 end
 
-function _auditable_device(device)
-    kind = device["kind"]
-    if kind == "behavioral_voltage_source"
-        law = _encoded_parameter(device, "voltage")
-        gradient = _encoded_parameter(device, "gradient")
-        law["type"] == "struct" && law["name"] == "CatalogLaw" || return false
-        gradient["type"] == "struct" && gradient["name"] == "CatalogGradient" || return false
-        law_kind = only(field["value"] for field in law["fields"] if field["key"] == "kind")
-        return law_kind["type"] == "symbol" && law_kind["value"] in ("limiter", "multiplier")
+function _pullback!(dp, dx, m, physical, runs, seed)
+    selectors = dp === nothing ? () : values(m.trainable)
+    paths = dx === nothing ? selectors : (selectors..., values(m.inputs)...)
+    # Do not let workers accumulate into shared parameter shadows. Each
+    # input column has its own shadow, and each parameter gets one partial
+    # derivative per experiment. The batch loss already includes its scaling.
+    partials = Matrix{Float64}(undef, length(selectors), length(runs))
+    _batch_foreach(m, length(runs)) do b
+        grad = _reverse_run(runs[b], m.analysis, paths, selectdim(seed, 2, b))
+        partials[:,b] = view(grad, 1:length(selectors))
+        if dx !== nothing
+            dx[:, b] .+= view(grad, length(selectors)+1:length(paths))
+        end
     end
-    return kind in ("voltage_source", "vcvs", "ccvs", "conductance", "capacitor", "switch")
+    if dp !== nothing
+        for (j, k) in enumerate(keys(dp))
+            dp[k][1] += sum(view(partials, j, :)) * (k in m.linear ? 1.0 : physical[k])
+        end
+    end
+    return nothing
 end
 
-"""
-Check the generated netlist and readout metadata against their original manifest.
-Return the declared external sources, clamp references and shared parameter paths.
-"""
-function audit(circuit::AdjointCircuit)
-    digest = bytes2hex(sha256(Amber.serialize_circuit(circuit.design)))
-    snapshot = Amber.circuit_snapshot(circuit.design)
-    devices = snapshot["root_body"]["primitives"]
-    sources = Dict(Symbol(p["name"]) => p for p in devices if p["kind"] == "voltage_source")
-    parameters = _conductance_names(circuit.layers)
-    internal = Tuple(
-        _device_name(l, :zero_reference, i)
-            for (l, shape) in enumerate(circuit.layers) for i in 1:max(2 * shape.rows, shape.columns)
-    )
-    expected = union(Set(c.name for c in circuit.controls), Set(internal))
-    known_models = all(_auditable_device, devices) && all(snapshot["templates"]) do template
-        all(p -> p["kind"] in ("capacitor", "switch", "vcvs"), template["body"]["primitives"])
-    end
-    zero_references = keys(sources) == expected && all(internal) do name
-        device = sources[name]
-        dc = _encoded_parameter(device, "dc")
-        dc["type"] == "float" && iszero(dc["value"]) &&
-            _encoded_parameter(device, "waveform")["type"] == "nothing"
-    end
-    declared_parameters = Set(Symbol(p["name"]) for p in devices if p["kind"] == "conductance")
-    physical_parameters = Set(name for layer in parameters for bank in layer for name in bank)
-    metadata = (
-        circuit.controls, circuit.layers, circuit.parameter_layout,
-        circuit.output_nodes, circuit.cotangent_nodes, circuit.phase_duration,
-    )
-    manifest_digest = _manifest_digest(digest, metadata)
-    valid = manifest_digest == circuit.manifest_sha256 && known_models && zero_references &&
-        declared_parameters == physical_parameters
-    return (;
-        valid, netlist_sha256 = digest, manifest_sha256 = manifest_digest, controls = circuit.controls,
-        zero_references = internal, conductance_devices = parameters,
-        layer_paths = map(layer -> layer.path, circuit.layers),
-    )
+# Keep sparse solver internals opaque to Enzyme when the layer is nested
+# in a larger differentiable program. Accumulate into existing shadows.
+import Enzyme.EnzymeRules: augmented_primal, reverse, RevConfigWidth,
+    augmented_rule_return_type, needs_primal, needs_shadow
+
+const _Argument = Union{Enzyme.Const, Enzyme.Duplicated, Enzyme.DuplicatedNoNeed}
+
+function augmented_primal(config::RevConfigWidth{1}, ::Enzyme.Const{typeof(_predict)},
+                          RT::Type{<:Enzyme.Annotation}, m::Enzyme.Const, ps::_Argument, x::_Argument)
+    y, runs = _simulate_batch(m.val, ps.val, x.val, true)
+    shadow = needs_shadow(config) ? zero(y) : nothing
+    tape = (components(m.val, ps.val), runs, shadow)
+    result = augmented_rule_return_type(typeof(config), RT, Any)
+    return result(needs_primal(config) ? y : nothing, shadow, tape)
 end
 
-_gradient_tree(index::Int, gradients) = gradients[index]
-_gradient_tree(layout::Tuple, gradients) = map(index -> _gradient_tree(index, gradients), layout)
-
-_measure(trace, node, i) = Amber.ustrip(Amber.V, Amber.voltage(trace, node)[i])
-
-"""
-Run the audited Amber transient and read the forward output, input cotangent,
-and physical conductance gradients with the same tree structure as the parameters.
-"""
-function simulate_adjoint(circuit::AdjointCircuit; max_step::Real = circuit.phase_duration / 100)
-    _positive(max_step) || throw(ArgumentError("max_step must be finite and positive"))
-    receipt = audit(circuit)
-    receipt.valid || throw(ArgumentError("generated circuit failed its netlist audit"))
-    phase = circuit.phase_duration
-    trace = Amber.transient(circuit.design, 0.0 => 4phase; adaptive = false, max_step)
-    forward_readout = searchsortedlast(trace.axis, phase)
-    output = [_measure(trace, node, forward_readout) for node in circuit.output_nodes]
-    last_time = length(trace.axis)
-    input_cotangent = [_measure(trace, node, last_time) for node in circuit.cotangent_nodes]
-    layer_gradients = map(Tuple(enumerate(circuit.layers))) do (l, shape)
-        (
-            gplus = [
-                _measure(trace, _device_name(l, :gradient_plus, i, j), last_time)
-                    for i in 1:shape.rows, j in 1:shape.columns
-            ],
-            gminus = [
-                _measure(trace, _device_name(l, :gradient_minus, i, j), last_time)
-                    for i in 1:shape.rows, j in 1:shape.columns
-            ],
-        )
+function reverse(::RevConfigWidth{1}, ::Enzyme.Const{typeof(_predict)},
+                 ::Type{<:Enzyme.Annotation}, tape, m::Enzyme.Const, ps::_Argument, x::_Argument)
+    physical, runs, shadow = tape
+    if shadow !== nothing
+        dp = ps isa Enzyme.Const ? nothing : ps.dval
+        dx = x isa Enzyme.Const ? nothing : x.dval
+        _pullback!(dp, dx, m.val, physical, runs, shadow)
     end
-    gradient = _gradient_tree(circuit.parameter_layout, layer_gradients)
-    return (; output, input_cotangent, gradient, trace, receipt)
+    return (nothing, nothing, nothing)
 end

@@ -65,8 +65,8 @@ Pkg.add(url="https://github.com/thimotedupuch/Amber.jl", subdir="Amber")
 
 The repository contains four sibling packages: [Amber](Amber/),
 [AmberMakie](AmberMakie/), [AmberSchematics](AmberSchematics/), and
-[AmberLearning](AmberLearning/), which models analog neural networks and
-generates switched adjoint circuits.
+[AmberLearning](AmberLearning/), which trains analog circuits with
+LuxCore, Enzyme and Optimisers.
 
 For development, clone the repository and instantiate Amber:
 
