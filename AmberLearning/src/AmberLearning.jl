@@ -27,6 +27,10 @@ Pass device arrays of the same shapes and types on subsequent calls.
 module AmberLearning
 
 import Amber, Enzyme, LuxCore, Optimisers, Random
+import LinearAlgebra
+
+export AnalogBlock, Port
+include("analog_block.jl")
 
 export AmberLayer, amber_gradient, CircuitLayer, components, amber_circuit
 export TeacherReference, compare_reference, mse, loss_gradient, train_step, LocalDescent, local_gradient, PulseWrite
@@ -134,7 +138,7 @@ export Sequential, Parallel, Feedback, Residual, ArrayBlock, Network, compose_el
 export compose_functional
 include("composition.jl")
 
-export Port, ports, check_connection, adapters
+export ports, check_connection, adapters
 include("ports.jl")
 
 export realize, map_parameters, compare_realizations

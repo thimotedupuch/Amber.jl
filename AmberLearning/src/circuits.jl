@@ -110,3 +110,30 @@ function amber_gradient(m::CircuitLayer{<:DifferentialCrossbarKernel}, ps, x::Ab
     end
     return (; loss=mse(y, target), gradient)
 end
+
+# Physical assembly uses nominal components. AmberLayer selects trainable
+# component paths after all stages have been wired together.
+function _wire!(m::CircuitLayer{<:SeriesRLC}, b, ins, outs, g, name)
+    p = m.nominal
+    mid = Amber.node!(b,Symbol(name,:_mid))
+    Amber.add!(b,Amber.resistor(only(ins),mid;value=only(p.R));name=Symbol(name,:_R))
+    Amber.add!(b,Amber.inductor(mid,only(outs);value=only(p.L));name=Symbol(name,:_L))
+    Amber.add!(b,Amber.capacitor(only(outs),g;value=only(p.C));name=Symbol(name,:_C))
+end
+
+function _wire!(m::CircuitLayer{<:DifferentialCrossbarKernel}, b, ins, outs, g, name)
+    for (i,out) in enumerate(outs)
+        Amber.add!(b,Amber.resistor(out,g;value=m.simulate.resistance);name=Symbol(name,:_R,i))
+        for (j,vin) in enumerate(ins)
+            for (key,a,c) in ((:plus,g,out),(:minus,out,g))
+                gm = m.nominal[key][i,j]
+                Amber.add!(b,Amber.transconductance(vin,g,a,c;gm);name=Symbol(name,:_,key,:_,i,:_,j))
+            end
+        end
+    end
+end
+
+function _apply(m::CircuitLayer{<:DifferentialCrossbarKernel}, x::Union{Number,AbstractVector})
+    y = m.simulate(reshape(_as_channels(x),:,1),m.nominal)
+    _one_or_many(vec(y))
+end

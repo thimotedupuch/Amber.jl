@@ -42,5 +42,25 @@ All blocks belong directly to AmberLearning. The series RLC layer is
 `DifferentialCrossbar(plus, minus)`. Use `TeacherReference` for training
 targets. `Reference` denotes an electrical reference.
 
-The remaining block declarations document planned interfaces. They have
-no methods yet. Physical values use SI units unless otherwise specified.
+Blocks are callable models. The individual docstrings specify signal conventions,
+state updates and units. Physical values use SI units unless otherwise specified.
+Functional composition evaluates models independently. Electrical composition
+requires a circuit builder for every stage and preserves shared nodes and loading.
+A model without a builder supports functional evaluation only. Detailed device
+and fabrication models require a circuit-specific realization factory.
+
+## Parameter sharing
+
+A functional array can reuse the same block object. Electrical array assembly
+creates separately named components. Equal nominal values alone do not keep
+those components tied during training or fabrication.
+
+For 1D and 2D cross-correlation, specify the input shape to assemble an
+electrical model. One independent voltage source per kernel tap distributes a
+common control voltage to the multipliers at every applicable position. Each
+output sums the resulting transconductance currents into a 1 kΩ load. The
+number of control sources scales with kernel size, while the multipliers and
+routing scale with the number of tap uses. The adjoint of each source collects
+contributions from all those uses. The functional calculation assumes unloaded
+outputs. Ideal control buses omit routing resistance, parasitic capacitance,
+device mismatch, control input current and the cost of driving the bus.
