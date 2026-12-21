@@ -41,20 +41,27 @@ Base.:^(a::_MOSJet, n::Integer) = n == 0 ? typeof(a)(1.0) : n == 1 ? a :
     _mos_lift(a, a.value^n, n * a.value^(n - 1), n * (n - 1) * a.value^(n - 2))
 
 # Solve 2q + log(q) = v in log space; no exponential overflow in strong inversion.
-function _mos_inversion(v::_MOSJet)
-    x = v.value
-    if x < -36
-        q = exp(x)
-    else
-        y = x > 1 ? log(x / 2) : x
-        for _ in 1:20
-            q = exp(y); step = (2q + y - x) / (2q + 1); y -= step
-            abs(step) < 2.0e-15 && break
-        end
+_mos_value(x::_MOSJet) = x.value
+_mos_value(x::Real) = x
+_mos_lift(x::Real,value,first,second) = value
+_mos_variable(x,i,::Val{:primal}) = x
+_mos_zero(x::_MOSJet) = typeof(x)(0.0)
+_mos_zero(x::Real) = zero(x)
+
+function _mos_inversion(v)
+    x = _mos_value(v)
+    y = _select_positive(x-1,log(max(x,1)/2),x)
+    for _ in 1:20
         q = exp(y)
+        step = (2q + y - x) / (2q + 1)
+        y -= step
+        _mos_converged(step) && break
     end
+    q = exp(y)
     return _mos_lift(v, q, q / (1 + 2q), q / (1 + 2q)^3)
 end
+_select_positive(x,a,b) = ifelse(x>0,a,b)
+_mos_converged(step) = abs(step) < 2.0e-15
 
 # Ward-Dutton drain partition after cancelling (qs-qd)^2 analytically.
 # This remains regular at Vds=0; swapping endpoints gives the source charge.
@@ -66,29 +73,21 @@ end
 function _mos_junction_charge(v, capacitance, model)
     potential = model.junction_potential; grading = model.junction_grading
     transition = 0.9potential
-    if v.value <= transition
-        base = 1 - v.value / potential
-        value = capacitance * potential / (1 - grading) * (1 - base^(1 - grading))
-        first = capacitance * base^(-grading)
-        second = capacitance * grading / potential * base^(-grading - 1)
-    else
-        base = 0.1
-        at_transition = capacitance * potential / (1 - grading) * (1 - base^(1 - grading))
-        first = capacitance * base^(-grading)
-        value = at_transition + first * (v.value - transition); second = 0.0
-    end
+    x = _mos_value(v)
+    base = 1 - min(x,transition) / potential
+    first = capacitance * base^(-grading)
+    value = capacitance * potential / (1 - grading) * (1 - base^(1 - grading)) +
+        first * max(x-transition,0)
+    second = _select_positive(x-transition,0.0,capacitance * grading / potential * base^(-grading-1))
     return _mos_lift(v, value, first, second)
 end
 
 function _mos_junction_current(v, saturation, ut)
-    x = v.value / ut
-    # Smooth exponential continuation above 40 avoids overflow during Newton.
-    if x > 40
-        value = exp(40) * (1 + x - 40) - 1; slope = exp(40)
-        curvature = 0.0
-    else
-        value = expm1(x); slope = exp(x); curvature = slope
-    end
+    x = _mos_value(v) / ut
+    limited = min(x,40)
+    slope = exp(limited)
+    value = expm1(limited) + slope * max(x-40,0)
+    curvature = _select_positive(x-40,0.0,slope)
     return _mos_lift(v, saturation * value, saturation * slope / ut, saturation * curvature / ut^2)
 end
 
@@ -110,9 +109,9 @@ function _charge_mos_evaluate(model::ChargeBasedMOSFET, kind, voltages; temperat
     drain_charge = scale * _mos_partition(qs, qd)
     source_charge = scale * _mos_partition(qd, qs)
     gate_charge = -drain_charge - source_charge
-    bulk_charge = typeof(channel)(0.0)
+    bulk_charge = _mos_zero(channel)
     charges = [drain_charge, gate_charge, source_charge, bulk_charge]
-    currents = [channel, typeof(channel)(0.0), -channel, typeof(channel)(0.0)]
+    currents = [channel, _mos_zero(channel), -channel, _mos_zero(channel)]
     for (other, capacitance) in (
             (1, model.gate_drain_overlap * model.width),
             (3, model.gate_source_overlap * model.width), (4, model.gate_bulk_capacitance),
@@ -139,8 +138,8 @@ function _charge_mos_evaluate(model::ChargeBasedMOSFET, kind, voltages; temperat
     end
     return (;
         currents = Tuple(currents), charges = Tuple(charges), channel,
-        source_inversion = qs.value, drain_inversion = qd.value,
-        thermal_conductance = mobility * abs(drain_charge.value + source_charge.value) / model.length^2,
+        source_inversion = _mos_value(qs), drain_inversion = _mos_value(qd),
+        thermal_conductance = mobility * abs(_mos_value(drain_charge) + _mos_value(source_charge)) / model.length^2,
     )
 end
 

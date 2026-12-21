@@ -43,16 +43,8 @@ _v(values, index) = index == 0 ? zero(eltype(values)) : values[index]
 _thermal_voltage(temperature) = 1.380649e-23 * Float64(_si_value(temperature, Unitful.K)) / 1.602176634e-19
 
 function _limited_exponential(argument)
-    return if argument > 80.0
-        expvalue = exp(80.0)
-        expvalue * (1 + argument - 80.0) - 1, expvalue
-    elseif argument < -80.0
-        expvalue = exp(-80.0)
-        expvalue - 1, zero(expvalue)
-    else
-        expvalue = exp(argument)
-        expvalue - 1, expvalue
-    end
+    e = exp(clamp(argument,-80.0,80.0))
+    return e * (1 + max(argument-80.0,0.0)) - 1, _select_positive(-80.0-argument,zero(e),e)
 end
 
 function _source_value(parameters, time, mode)

@@ -62,16 +62,16 @@ function _catalog_value_gradient(l::CatalogLaw, v)
     elseif l.kind === :jfet
         idss, vp, lambda, polarity = p
         # Controls are Vds and Vgs. Swap source/drain in reverse operation.
-        d = polarity * x; g = polarity * v[2]; reverse = d < 0
-        u = abs(d); gate = reverse ? g - d : g
-        over = gate - vp
-        over <= 0 && return 0.0, (0.0, 0.0, 0.0, 0.0)
+        d = polarity * x
+        u = abs(d)
+        over = max(polarity * v[2] - min(d,0) - vp,0)
         beta = 2idss / vp^2
-        base = u < over ? beta * (over * u - u^2 / 2) : beta * over^2 / 2
-        du = (u < over ? beta * (over - u) : 0.0) * (1 + lambda * u) + lambda * base
-        dg = beta * min(u, over) * (1 + lambda * u)
-        return polarity * (reverse ? -1 : 1) * base * (1 + lambda * u),
-            (reverse ? du + dg : du, reverse ? -dg : dg, 0.0, 0.0)
+        drop = min(u,over)
+        base = beta * drop * (over - drop / 2)
+        du = beta * max(over-u,0) * (1 + lambda * u) + lambda * base
+        dg = beta * drop * (1 + lambda * u)
+        return polarity * _select_positive(-d,-base,base) * (1 + lambda * u),
+            (_select_positive(-d,du+dg,du), _select_positive(-d,-dg,dg), 0.0, 0.0)
     end
     error("unknown catalogue law $(l.kind)")
 end

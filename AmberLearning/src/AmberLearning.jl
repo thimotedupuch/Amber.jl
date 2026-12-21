@@ -103,13 +103,15 @@ arrays, e.g. Reactant.to_rarray(x), using the same precision for ps and x.
 For AmberLayer use a fixed topology and independent source inputs (.dc).
 Pass channels × batch for constant drives or channels × batch × steps
 for values at BDF1 step ends. Transient outputs include the initial state.
-Choose DC or fixed BDF1 from zero with every step saved, voltage/state
-probes and independent positive R, G, L or C values for training.
+Choose DC or fixed BDF1 from zero with every step saved and voltage/state
+probes. Amber.residual_program records native current and charge equations
+with the selected SI parameters. Component values, model fields and gains
+may be trained, including additive offsets. Equations must use traceable
+scalar arithmetic. Custom callbacks cannot branch on a host Bool derived
+from an unknown. Use finite transition widths when physically appropriate.
 
 Linear circuits share a dense factorization. Nonlinear circuits use a dense
 Jacobian per sample, Enzyme forward derivatives and an implicit adjoint.
-Supported nonlinearities include diodes (constant storage only in transient),
-NPN, level-1 MOS, smooth switches and Reactant-compatible behavioral sources.
 A failed Newton solve returns NaN for that column. Check finite predictions
 before training. Use threaded CPU simulation for adaptive steps, events,
 AC or unsupported devices.

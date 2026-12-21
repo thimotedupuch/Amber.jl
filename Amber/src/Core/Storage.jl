@@ -30,7 +30,7 @@ function _storage_batch!(workspace, batch::PrimitiveBatch{Val{:diode}}, state, t
         v = _workspace_value(state, p) - _workspace_value(state, n)
         _stamp_two_terminal!(
             workspace.storage, workspace.storage_jacobian.nzval, batch, device,
-            charge(model, v; temperature), differential_capacitance(model, v; temperature)
+            charge(model, v; temperature), workspace.storage_jacobian.nzval === nothing ? 0.0 : differential_capacitance(model, v; temperature)
         )
     end
     return
@@ -61,11 +61,11 @@ function _mos_storage!(workspace, batch, kind, state, temperature)
         if model isa ChargeBasedMOSFET
             evaluated = _charge_mos_evaluate(
                 model, kind, ntuple(j -> _workspace_value(state, nodes[j]), 4); temperature,
-                order = workspace.storage_jacobian.nzval === nothing ? Val(0) : Val(1)
+                order = hasproperty(workspace,:static_only) ? Val(:primal) : workspace.storage_jacobian.nzval === nothing ? Val(0) : Val(1)
             )
             for row in 1:4
                 q = evaluated.charges[row]
-                _workspace_add!(workspace.storage, nodes[row], q.value)
+                _workspace_add!(workspace.storage, nodes[row], _mos_value(q))
                 workspace.storage_jacobian.nzval === nothing && continue
                 for column in 1:4
                     _workspace_matrix_stamp!(workspace.storage_jacobian.nzval, batch, device, 4, row, column, q.gradient[column])

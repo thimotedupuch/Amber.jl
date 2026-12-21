@@ -10,7 +10,6 @@ function _device_plan(m, ps, x)
         throw(ArgumentError("inputs and parameters must share Float32 or Float64 precision"))
     keys(ps) == keys(m.trainable) && all(p -> size(p) == (1,), ps) ||
         throw(ArgumentError("unexpected device parameters"))
-    isempty(m.linear) || throw(ArgumentError("device linear solves use positive log-scaled parameters"))
     transient = a isa Amber.Transient
     steps, scale = 1, 0.0
     if transient
@@ -44,99 +43,67 @@ function _device_plan(m, ps, x)
         Amber._linear_output_selector(cc, obs)
     end
     base = Amber.with_parameters(cc, (path => 0.0 for path in m.inputs)...)
-    z = zeros(cc.n)
-    temp = a.temperature
-    bias = -Amber.residual(base, z, z, 0.0; mode=:dc, temperature=temp)
-    g, c = Amber._static_dynamic_jacobians(base, z; mode=:dc, temperature=temp)
-    devices = Any[]
-    for b in base.parameters.batches
-        Amber._linear_batch(b) && continue
-        f, dg, _ = Amber._sensitivity_batch_stamps(b,z,length(g.nzval),temp,true)
-        bias .+= f
-        g.nzval .-= dg
-        # Supported devices have voltage-independent storage. Keep it in C.
-    end
-    static_matrix = Matrix{T}(g)
-    for b in base.parameters.batches
-        Amber._linear_batch(b) && continue
-        for i in eachindex(b.parameters)
-            push!(devices,_device(base,b,i,temp,T,static_matrix,transient))
-        end
-    end
-    # For R, G, L and C the stamp is exactly proportional to the physical
-    # value or its reciprocal. Extract each contribution before summation.
-    stamps = map(keys(m.trainable)) do k
-        path = m.trainable[k]
-        rates = Amber._sensitivity_parameter_direction(base, path)
-        kinds = unique([Amber._batch_kind(base.parameters.batches[l.batch]) for l in keys(rates)])
-        length(kinds) == 1 && only(kinds) in (:resistor, :conductance, :capacitor, :inductor) &&
-            all(l -> l.field === :value, keys(rates)) && length(rates) == 1 ||
-            throw(ArgumentError("device training requires independent R, G, C or L values"))
-        sign = only(kinds) === :resistor ? -1.0 : 1.0
-        _, dg, dc = Amber._sensitivity_parameter_stamps(base, rates, z, length(g.nzval), temp, true)
-        static, storage = copy(g), copy(c)
-        static.nzval .= sign * m.nominal[k] .* dg
-        storage.nzval .= sign * m.nominal[k] * scale .* dc
-        (; sign=T(sign), g=Matrix{T}(static), h=Matrix{T}(storage))
-    end
-    return (; steps, transient, stamps=NamedTuple{keys(ps)}(stamps), g=static_matrix,
-            devices=Tuple(devices), start=T(transient ? first(a.interval) : 0),
-            dt=T(transient ? a.max_step : 0),
-            h=Matrix{T}(scale .* c), bias=T.(bias), drive=T.(hcat(inputs...)),
-            sense=T.(permutedims(hcat(outputs...))))
+    program = Amber.residual_program(base,values(m.trainable); temperature=a.temperature,transient)
+    return (; steps, transient, program, linear=Val(all(Amber._linear_batch,base.parameters.batches)),
+        nominal=map(T,m.nominal), additive=Val(m.linear), scale=T(scale),
+        start=T(transient ? first(a.interval) : 0), dt=T(transient ? a.max_step : 0),
+        drive=T.(hcat(inputs...)), sense=T.(permutedims(hcat(outputs...))))
 end
 
-function _matrices(plan, ps)
-    g, h = plan.g, plan.h
-    for k in keys(ps)
-        s = plan.stamps[k]
-        delta = exp.(s.sign .* ps[k]) .- 1
-        g = g .+ s.g .* delta
-        h = h .+ s.h .* delta
+function _physical(ps, nominal, ::Val{A}) where A
+    values = map(keys(ps)) do k
+        k in A ? nominal[k] .+ ps[k] : nominal[k] .* exp.(ps[k])
     end
-    return g .+ h, h
+    return Reactant.materialize_traced_array(reshape(vcat(values...),length(ps),1))
 end
 
 function _states(plan, ps, x)
-    system, h = _matrices(plan, ps)
-    factor = isempty(plan.devices) ? lu(system) : nothing
-    rhs = plan.drive * reshape(x, size(x,1), :) .+ plan.bias
-    drives = Reactant.materialize_traced_array(reshape(rhs, size(rhs,1), size(x,2), :))
+    p = _physical(ps,plan.nominal,plan.additive)
+    rhs = plan.drive * reshape(x,size(x,1),:)
+    drives = Reactant.materialize_traced_array(reshape(rhs,size(rhs,1),size(x,2),:))
     prev = zero(drives[:,:,1])
-    states = similar(rhs, size(prev)..., plan.steps+1)
+    states = similar(rhs,size(prev)...,plan.steps+1)
     states[:,:,1] = prev
+    model = (; plan.program, p, plan.scale, time=plan.start)
+    system = _system(plan.linear,prev,model)
+    factor = system === nothing ? nothing : lu(system)
     Reactant.@trace for t in 1:plan.steps
-        b = drives[:,:,ndims(x) == 3 ? t : 1] .+ h * prev
-        prev = _solve(plan.devices, factor, system, prev, b, plan.start + t * plan.dt)
+        step = (; plan.program, p, plan.scale, time=plan.start + t * plan.dt)
+        b = drives[:,:,ndims(x) == 3 ? t : 1] .+ _history(prev,step)
+        prev = _solve(factor,step,prev,b)
         states[:,:,t+1] = prev
     end
-    y = reshape(plan.sense * reshape(states, size(rhs,1), :), size(plan.sense,1), size(x,2), :)
-    return plan.transient ? y : y[:,:,2], states, system, h
+    y = reshape(plan.sense * reshape(states,size(rhs,1),:),size(plan.sense,1),size(x,2),:)
+    return plan.transient ? y : y[:,:,2], states, system, p
 end
 
 function _gradient(plan, ps, x, target)
-    y, states, system, h = _states(plan, ps, x)
-    loss = AmberLearning.mse(y, target)
+    y, states, system, p = _states(plan,ps,x)
+    loss = AmberLearning.mse(y,target)
     dy = (2 .* (y .- target)) ./ length(y)
-    rhs = permutedims(plan.sense) * reshape(dy, size(dy,1), :)
-    seeds = Reactant.materialize_traced_array(reshape(rhs, size(states,1), size(states,2), :))
-    factor = isempty(plan.devices) ? lu(permutedims(system)) : nothing
+    rhs = permutedims(plan.sense) * reshape(dy,size(dy,1),:)
+    seeds = Reactant.materialize_traced_array(reshape(rhs,size(states,1),size(states,2),:))
+    factor = system === nothing ? nothing : lu(permutedims(system))
     carry = zero(states[:,:,1])
-    dg, dh = zero(system), zero(system)
+    dp = zero(p)
     offset = Int(plan.transient)
     Reactant.@trace for i in 1:plan.steps
         t = plan.steps + 1 - i
-        lambda = _adjoint_solve(plan.devices, factor, system, states[:,:,t+1],
-            seeds[:,:,t+offset] .+ carry, plan.start + t * plan.dt)
-        carry = permutedims(h) * lambda
-        z = states[:,:,t+1]
-        dg = dg .- lambda * permutedims(z)
-        dh = dh .+ lambda * permutedims(states[:,:,t] .- z)
+        z, prev = states[:,:,t+1], states[:,:,t]
+        model = (; plan.program, p, plan.scale, time=plan.start + t * plan.dt)
+        lambda = _adjoint_solve(factor,model,z,seeds[:,:,t+offset] .+ carry)
+        j = _jacobian(_history,prev,model)
+        carry = Reactant.materialize_traced_array(dropdims(sum(j .* reshape(lambda,size(z,1),1,:); dims=1);dims=1))
+        dp = dp .- _parameter_product(p,z,prev,model,lambda)
     end
-    gradient = map(plan.stamps, ps) do s, p
-        s.sign .* exp.(s.sign .* p) .* sum(dg .* s.g .+ dh .* s.h)
-    end
+    gradient = _pullback(ps,p,dp,plan.additive)
     return (; loss, gradient)
+end
+
+function _pullback(ps,p,dp,::Val{A}) where A
+    return NamedTuple{keys(ps)}(ntuple(length(ps)) do k
+        keys(ps)[k] in A ? dp[k:k,1] : dp[k:k,1] .* p[k:k,1]
+    end)
 end
 
 function AmberLearning.compile_inference(m::AmberLearning.AmberLayer, ps, x)

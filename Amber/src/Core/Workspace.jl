@@ -297,6 +297,10 @@ function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:diode}}, state, 
         p = batch.terminals[1][device]; n = batch.terminals[2][device]; model = batch.parameters[device].model
         voltage = _workspace_value(state, p) - _workspace_value(state, n)
         current, conductance = _diode_conduction(model, voltage, temperature)
+        if hasproperty(workspace,:static_only)
+            _stamp_two_terminal!(residual,nothing,batch,device,current,conductance)
+            continue
+        end
         capacitance = differential_capacitance(model, voltage; temperature)
         current += capacitance * (_workspace_value(derivative, p) - _workspace_value(derivative, n))
         rate = _workspace_value(derivative, p) - _workspace_value(derivative, n)
@@ -352,12 +356,12 @@ function _assemble_mosfet_batch!(workspace, batch, kind::Symbol, state, derivati
         if model isa ChargeBasedMOSFET
             evaluated = _charge_mos_evaluate(
                 model, kind, (vd, vg, vs, vb); temperature,
-                order = nzval === nothing ? Val(1) : Val(2)
+                order = hasproperty(workspace,:static_only) ? Val(:primal) : nzval === nothing ? Val(1) : Val(2)
             )
             rates = ntuple(i -> _workspace_value(derivative, q[i]), 4)
             for row in 1:4
                 conductive = evaluated.currents[row]; charge = evaluated.charges[row]
-                current = conductive.value + sum(charge.gradient[j] * rates[j] for j in 1:4)
+                current = hasproperty(workspace,:static_only) ? conductive : conductive.value + sum(charge.gradient[j] * rates[j] for j in 1:4)
                 _workspace_add!(residual, q[row], current)
                 nzval === nothing && continue
                 for column in 1:4
@@ -368,7 +372,8 @@ function _assemble_mosfet_batch!(workspace, batch, kind::Symbol, state, derivati
             end
             continue
         end
-        channel, derivatives = _mosfet_channel(model, kind, vd, vg, vs, vb; temperature)
+        channel, derivatives = _mosfet_channel(model, kind, vd, vg, vs, vb; temperature,
+            tangent=nzval !== nothing)
         _workspace_add!(residual, q[1], channel); _workspace_add!(residual, q[3], -channel)
         capacitances = ((2, 3, model.gate_source_capacitance), (2, 1, model.gate_drain_capacitance), (2, 4, model.gate_bulk_capacitance))
         for (a, b, capacitance) in capacitances
@@ -380,6 +385,7 @@ function _assemble_mosfet_batch!(workspace, batch, kind::Symbol, state, derivati
             _workspace_matrix_stamp!(nzval, batch, device, 4, b, a, -conductance)
             _workspace_matrix_stamp!(nzval, batch, device, 4, b, b, conductance)
         end
+        nzval === nothing && continue
         for column in 1:4
             _workspace_matrix_stamp!(nzval, batch, device, 4, 1, column, derivatives[column])
             _workspace_matrix_stamp!(nzval, batch, device, 4, 3, column, -derivatives[column])
@@ -424,11 +430,12 @@ function _assemble_batch!(workspace, batch::PrimitiveBatch{Val{:opamp}}, state, 
         _workspace_add!(residual, q[3], output_current)
         drop = _workspace_value(state, q[3]) - limited
         bound = isinf(model.output_current_limit) ? Inf : model.output_resistance * model.output_current_limit
-        output_slope = abs(drop) < bound ? 1.0 : 0.0
         drive = pole * (target - state[Int(internal)])
-        drive_slope = abs(drive) < model.slew_rate ? 1.0 : 0.0
         residual[Int(branch)] += clamp(drop, -bound, bound) - model.output_resistance * output_current
         residual[Int(internal)] += derivative[Int(internal)] - clamp(drive, -model.slew_rate, model.slew_rate)
+        nzval === nothing && continue
+        output_slope = abs(drop) < bound ? 1.0 : 0.0
+        drive_slope = abs(drive) < model.slew_rate ? 1.0 : 0.0
         _workspace_stamp!(nzval, batch.jacobian_slots[1, device], one(output_current))
         _workspace_stamp!(nzval, batch.jacobian_slots[2, device], output_slope)
         _workspace_stamp!(nzval, batch.jacobian_slots[3, device], -model.output_resistance)

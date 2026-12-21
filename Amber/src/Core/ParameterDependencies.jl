@@ -137,12 +137,9 @@ end
 function _derived_parameter_value(rule,source)
     value=Float64(source); spec=rule.specification
     isfinite(value) || throw(ArgumentError("nonfinite source for derived parameter"))
-    if spec.operation in (:inverse,:calibrated_loss)
-        value > 0 || throw(ArgumentError("inverse parameter dependency requires positive source"))
-        value=spec.offset+spec.scale/(spec.operation === :calibrated_loss ? 2pi*spec.divisor*value : spec.divisor*value)
-    else
-        value=spec.offset+spec.scale*value
-    end
+    spec.operation in (:inverse,:calibrated_loss) && value <= 0 &&
+        throw(ArgumentError("inverse parameter dependency requires positive source"))
+    value = _derived_expression(spec,value)
     isfinite(value) || throw(ArgumentError("derived parameter is nonfinite"))
     return value
 end
@@ -192,4 +189,11 @@ function parameter_dependencies(circuit)
         push!(result,(;source=path,target=path,operation=:rebuild,scale=0.0,offset=0.0,divisor=1.0))
     end
     return result
+end
+
+function _derived_expression(spec,value)
+    if spec.operation in (:inverse,:calibrated_loss)
+        return spec.offset+spec.scale/(spec.operation === :calibrated_loss ? 2pi*spec.divisor*value : spec.divisor*value)
+    end
+    return spec.offset+spec.scale*value
 end
