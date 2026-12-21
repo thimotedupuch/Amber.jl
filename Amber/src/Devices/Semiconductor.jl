@@ -64,7 +64,10 @@ function _junction_depletion(model::JunctionDiode, voltage)
     return base(min(voltage,transition)) + ctransition * max(voltage-transition,0)
 end
 
-function charge(model::JunctionDiode, voltage::Real; temperature = 300.0)
+charge(model::JunctionDiode, voltage::Real; temperature = 300.0) =
+    _diode_charge(model, voltage, temperature)
+
+function _diode_charge(model, voltage, temperature)
     data = getfield(model, :data); vt = _thermal_voltage(temperature) * data.ideality
     forward, _ = _limited_exponential(voltage / vt)
     return _junction_depletion(model, voltage) + data.transit_time * data.saturation_current * forward

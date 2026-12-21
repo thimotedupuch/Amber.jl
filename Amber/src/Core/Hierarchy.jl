@@ -669,26 +669,6 @@ function _register_template!(builder::CircuitBuilder, template::SubcircuitTempla
     end
 end
 
-function _named_values(specs, table::NameTable, supplied, what::AbstractString)
-    supplied isa NamedTuple || (supplied = (; supplied...))
-    supplied_names = keys(supplied)
-    expected_names = Tuple(Symbol(_name(table, spec.name)) for spec in specs)
-    unknown = setdiff(supplied_names, expected_names)
-    isempty(unknown) || throw(ArgumentError("unknown $(what)(s): $(join(string.(unknown), ", "))"))
-    output = Any[]
-    for spec in specs
-        name = Symbol(_name(table, spec.name))
-        if hasproperty(supplied, name)
-            push!(output, getproperty(supplied, name))
-        elseif spec isa ParameterSpec
-            push!(output, spec.default)
-        else
-            throw(ArgumentError("missing required $(what) $(String(name))"))
-        end
-    end
-    return output
-end
-
 function instance!(
         builder::CircuitBuilder, template::SubcircuitTemplate;
         instance_name, connections, parameters = NamedTuple(), partition = :auto, parent = InstanceId(0)

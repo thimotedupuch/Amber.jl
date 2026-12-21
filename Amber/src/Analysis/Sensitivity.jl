@@ -108,15 +108,22 @@ function _sensitivity_batch(batch::ResistorBatch, device, ::Val{:value}, value)
     parameters = copy(batch.parameters)
     conductance[device], parameters[device] =
         _resistor_parameter_values(parameters[device], eltype(conductance), value)
-    return ResistorBatch(batch.p, batch.n, conductance, parameters,
-        batch.residual_slots, batch.jacobian_slots, batch.locators)
+    return _batch_with_parameters(batch, parameters, conductance)
 end
 
-function _sensitivity_batch(batch::PrimitiveBatch{K,N,P}, device, ::Val{F}, value) where {K,N,P,F}
+function _sensitivity_batch(batch::PrimitiveBatch, device, ::Val{F}, value) where F
     parameters = copy(batch.parameters)
-    parameters[device] = _primitive_parameter_values(_batch_kind(batch), parameters[device], F, value)
-    return PrimitiveBatch{K,N,P}(batch.terminals, parameters, batch.residual_slots,
-        batch.jacobian_slots, batch.branch_unknowns, batch.control_unknowns, batch.state_unknowns, batch.locators)
+    p = parameters[device]
+    # The validated SI field can be differentiated without tracing the
+    # unit conversion and validation in the public model constructor.
+    parameters[device] = if !hasproperty(p,F) && hasfield(typeof(p.model),:data) &&
+            p.model.data isa NamedTuple && hasproperty(p.model.data,F)
+        model = typeof(p.model)(merge(p.model.data, NamedTuple{(F,)}((value,))))
+        merge(p, (; model))
+    else
+        _primitive_parameter_values(_batch_kind(batch),p,F,value)
+    end
+    return _batch_with_parameters(batch, parameters)
 end
 
 function _sensitivity_parameter_stamp(batch, device, field, value, rate, state, slots, temperature, storage)

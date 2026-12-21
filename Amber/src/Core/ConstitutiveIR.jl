@@ -113,51 +113,20 @@ function _constitutive_value(kernel::ConstitutiveKernel, inputs::NamedTuple)
     return (; values..., derivatives)
 end
 
-# Complete existing diode conduction law, including both exponential continuations
-# and avalanche onset. Charge is deliberately not represented by this prototype.
-function _diode_conduction_ir(model::JunctionDiode)
-    v = EquationInput{:voltage}(); temperature = EquationInput{:temperature}()
-    saturation = EquationInput{:saturation_current}()
-    vt = (1.380649e-23 / 1.602176634e-19 * model.ideality) * temperature
-    function limited(x)
-        _equation_positive(x - 80, exp(80.0) * (1 + x - 80) - 1,
-            _equation_positive(-80 - x, EquationLiteral(exp(-80.0) - 1), exp(x) - 1))
-    end
-    conduction = saturation * limited(v / vt)
-    if isfinite(model.breakdown_voltage)
-        argument = (-v - model.breakdown_voltage) / vt
-        conduction -= _equation_positive(argument, model.breakdown_current * limited(argument), EquationLiteral(0))
-    end
-    return ConstitutiveLaw(conduction, EquationLiteral(0))
-end
+# Adapt the scalar operations of the native device law to the symbolic IR.
+Base.zero(::ConstitutiveExpr) = EquationLiteral(0)
+_select_positive(x::ConstitutiveExpr,a,b) =
+    _equation_positive(x,_equation_expr(a),_equation_expr(b))
+Base.min(x::ConstitutiveExpr,y::Real) = _select_positive(x-y,y,x)
+Base.max(x::ConstitutiveExpr,y::Real) = _select_positive(x-y,x,y)
+Base.clamp(x::ConstitutiveExpr,lo::Real,hi::Real) = min(max(x,lo),hi)
+_thermal_voltage(t::ConstitutiveExpr) = _thermal_voltage(1.0) * t
 
-
-"""Complete local diode current/charge law, using the production continuation rules.
-
-Model options are construction-time literals; voltage, temperature and saturation
-current are runtime inputs. No production assembly kernel is replaced.
-"""
 function _diode_constitutive_ir(model::JunctionDiode)
-    conduction = _diode_conduction_ir(model).current
-    v = EquationInput{:voltage}(); temperature = EquationInput{:temperature}()
-    saturation = EquationInput{:saturation_current}()
-    vt = (1.380649e-23 / 1.602176634e-19 * model.ideality) * temperature
-    argument = v / vt
-    forward = _equation_positive(argument - 80,
-        exp(80.0) * (1 + argument - 80) - 1,
-        _equation_positive(-80 - argument, EquationLiteral(exp(-80.0)-1), exp(argument)-1))
-    diffusion = model.transit_time * saturation * forward
-    capacitance = model.junction_capacitance
-    if iszero(capacitance)
-        return ConstitutiveLaw(conduction, diffusion)
-    end
-    potential = model.junction_potential; grading = model.grading_coefficient
-    transition = 0.9potential
-    function depletion(x)
-        abs(1-grading) < 1e-12 ? -capacitance * potential * log1p(-x/potential) :
-            capacitance * potential / (1-grading) * (1-(1-x/potential)^(1-grading))
-    end
-    continuation = depletion(transition) + capacitance * (1-transition/potential)^(-grading) * (v-transition)
-    stored = _equation_positive(v-transition, continuation, depletion(v)) + diffusion
-    return ConstitutiveLaw(conduction, stored)
+    v = EquationInput{:voltage}()
+    t = EquationInput{:temperature}()
+    data = merge(model.data,(saturation_current=EquationInput{:saturation_current}(),))
+    symbolic = JunctionDiode(data)
+    current, _ = _diode_conduction(symbolic,v,t)
+    return ConstitutiveLaw(current,_diode_charge(symbolic,v,t))
 end

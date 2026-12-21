@@ -16,9 +16,9 @@ using Test, Amber
     branch = Amber._equation_positive(v, v, exp(-v))
     @test Amber._equation_value(branch, (;voltage=1e4)) == 1e4
 end
-@testset "diode IR versus independent device kernels" begin
+@testset "symbolic diode derivatives versus analytic and numerical derivatives" begin
     for model in (JunctionDiode(), JunctionDiode(breakdown_voltage=5.0, breakdown_current=1e-6))
-        law = Amber._diode_conduction_ir(model)
+        law = Amber._diode_constitutive_ir(model)
         kernel = Amber._constitutive_kernel(law, (:voltage, :temperature, :saturation_current))
         for temperature in (250.0, 300.0, 400.0), voltage in (-10.0, -5.1, -0.1, 0.0, 0.4, 0.8, 3.0)
             inputs = (;voltage, temperature, saturation_current=model.saturation_current)

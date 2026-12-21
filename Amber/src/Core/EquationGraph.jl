@@ -122,13 +122,3 @@ const _DEVICE_STAMP_PLANS = Dict(
     index <= n + 1 + length(states) && return states[index - n - 1]
     return control
 end
-
-function _emit_stamp_positions!(emit, kind::Symbol, terminals, branch::Int32, states, control::Int32)
-    for (row, column) in _DEVICE_STAMP_PLANS[kind].positions
-        emit(
-            _stamp_unknown(row, terminals, branch, states, control),
-            _stamp_unknown(column, terminals, branch, states, control)
-        )
-    end
-    return
-end

@@ -48,7 +48,7 @@ end
 _measure_loss(values, ctx, probe, weights) = sum(weights .* _read(values, ctx, probe))
 
 function _direct_loss(value, field, values, ctx, probe, weights)
-    updated = _numerical_batch(probe.batch, probe.device, field, value)
+    updated = Amber._sensitivity_batch(probe.batch, probe.device, field, value)
     return real(sum(weights .* _measure((; ctx..., values), probe, updated)))
 end
 

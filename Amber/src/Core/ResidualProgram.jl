@@ -82,15 +82,6 @@ function _program_parameters(p, fields)
     end
     return p
 end
-function _program_batch(b::PrimitiveBatch{K,N}, params) where {K,N}
-    return PrimitiveBatch{K,N,eltype(params)}(b.terminals,params,b.residual_slots,
-        b.jacobian_slots,b.branch_unknowns,b.control_unknowns,b.state_unknowns,b.locators)
-end
-function _program_batch(b::ResistorBatch, params)
-    return ResistorBatch(b.p,b.n,[inv(p.value) for p in params],params,
-        b.residual_slots,b.jacobian_slots,b.locators)
-end
-
 """
     residual_program(cc, paths; temperature=300.0, transient=true)
 
@@ -129,7 +120,7 @@ function residual_program(cc, paths; temperature=300.0, transient=true)
     for (i,b) in enumerate(cc.parameters.batches)
         params = Any[_program_parameters(p,get(patches,(i,j),()))
                     for (j,p) in enumerate(b.parameters)]
-        batch = _program_batch(b,params)
+        batch = _batch_with_parameters(b,params)
         _assemble_batch!(sink,batch,z,zero(z),t,0.0,transient ? :time : :dc,1.0,temperature)
         transient && _storage_batch!(sink,batch,z,temperature)
     end

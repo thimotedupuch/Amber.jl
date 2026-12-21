@@ -1,25 +1,7 @@
-_numerical_batch(batch, device, field, value) =
-    Amber._sensitivity_batch(batch, device, field, value)
-
-# Amber has already validated and converted these fields to SI. Differentiating
-# the user-facing constructor would also trace its unit dictionary lookups.
-function _numerical_batch(batch::Amber.PrimitiveBatch, device, field::Val{F}, value) where F
-    p = batch.parameters[device]
-    if hasproperty(p, F) || !hasfield(typeof(p.model), :data) ||
-       !(p.model.data isa NamedTuple) || !hasproperty(p.model.data, F)
-        return Amber._sensitivity_batch(batch, device, field, value)
-    end
-    model = typeof(p.model)(merge(p.model.data, NamedTuple{(F,)}((value,))))
-    parameters = copy(batch.parameters)
-    parameters[device] = merge(p, (; model))
-    return typeof(batch)(batch.terminals, parameters, batch.residual_slots, batch.jacobian_slots,
-        batch.branch_unknowns, batch.control_unknowns, batch.state_unknowns, batch.locators)
-end
-
 # Contract the two parts of the DAE, f(x,t,p) + d q(x,p)/dt = 0, with
 # their cotangents. Only the numerical device field is active in Enzyme.
 function _stamp_product(value, batch, device, field, state, time, mode, temperature, df, dq)
-    updated = _numerical_batch(batch, device, field, value)
+    updated = Amber._sensitivity_batch(batch, device, field, value)
     f, q = zero(state), zero(state)
     skip = (; nzval=nothing)
     sink = (; residual=f, storage=q, jacobian=skip, storage_jacobian=skip,
@@ -60,11 +42,11 @@ _start(t, z) = _Step(t, z, 0, 0, 0, 0, 0, false, nothing, false)
 
 function _run(cc, a::Amber.OperatingPoint, record)
     op = Amber._require_converged(Amber.simulate(cc, a), "AmberLayer DC")
-    return op, [_start(0.0, op.values[:,1])]
+    return op, record ? [_start(0.0, op.values[:,1])] : nothing
 end
 
 function _run(cc, a::Amber.Transient, record)
-    steps = [_start(first(a.interval), Float64[])]
+    steps = record ? [_start(first(a.interval), Float64[])] : nothing
     older = 0
     function accept(t, z, alpha, beta, gamma, trap, half, crossings, pre)
         prev = length(steps)
@@ -84,7 +66,7 @@ function _run(cc, a::Amber.Transient, record)
     result = Amber.transient(cc, a.interval; a.saveat, a.max_step, a.method,
         a.adaptive, a.temperature, a.solver, a.initial, a.event_mode, a.integration,
         step_recorder=record ? accept : nothing)
-    steps[1] = _start(first(result.axis), result.values[:,1])
+    record && (steps[1] = _start(first(result.axis), result.values[:,1]))
     return result, steps
 end
 
@@ -93,7 +75,9 @@ function _simulate_batch(m, ps, x::AbstractMatrix, record)
         throw(DimensionMismatch("expected input fields × nonempty batch"))
     base = amber_circuit(m, ps)
     n = size(x, 2)
-    runs = Vector{NamedTuple}(undef, n)
+    # Only training needs the full solution after reading the output ports.
+    runs = record ? Vector{NamedTuple}(undef, n) : nothing
+    samples = Vector{NamedTuple}(undef, n)
     _batch_foreach(m, n) do b
         col = view(x, :, b)
         cc = Amber.with_parameters(base, (k => v for (k,v) in zip(m.inputs, col))...)
@@ -101,14 +85,15 @@ function _simulate_batch(m, ps, x::AbstractMatrix, record)
         metrics = map(o -> _readout(result, o), m.outputs)
         ctx = _context(result)
         traces = map(metric -> _read(result.values, ctx, metric), metrics)
-        runs[b] = (; cc, result, steps, metrics, traces)
+        samples[b] = (; result.axis, traces)
+        record && (runs[b] = (; cc, result, steps, metrics))
     end
-    axis = first(runs).result.axis
-    all(r -> r.result.axis == axis, runs) ||
+    axis = first(samples).axis
+    all(r -> r.axis == axis, samples) ||
         throw(DimensionMismatch("different simulation grids, specify saveat"))
     ac = m.analysis isa Amber.SmallSignal
     y = Array{ac ? ComplexF64 : Float64}(undef, length(m.outputs), n, length(axis))
-    for (b, r) in enumerate(runs), i in eachindex(m.outputs)
+    for (b, r) in enumerate(samples), i in eachindex(m.outputs)
         y[i,b,:] = r.traces[i]
     end
     ac && return cat(real.(y), imag.(y); dims=4), runs
@@ -168,9 +153,7 @@ function _reverse_run(run, a, paths, seed)
                 df[s.prev] .-= lambda
             end
         end
-        if a isa Amber.Transient
-            _accumulate!(gradient, directions, cc, s.state, s.time, :time, temp, df[k], dq[k])
-        end
+        _accumulate!(gradient, directions, cc, s.state, s.time, :time, temp, df[k], dq[k])
     end
     if a isa Amber.Transient
         a.initial === nothing || a.initial === :discharged || return gradient

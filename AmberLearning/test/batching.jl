@@ -14,6 +14,7 @@ _coupled_loss(y, target) = mse(y, target) + abs2(sum(y .- target) / length(y))
         ps, st = LuxCore.setup(Xoshiro(1), batch)
         expected = first(serial(x, ps, st))
         @test first(batch(x, ps, st)) == expected
+        @test last(AmberLearning._simulate_batch(batch, ps, x, false)) === nothing
         target = fill(0.25, size(expected))
         ref = loss_gradient(serial, ps, x, target, _coupled_loss)
         @test loss_gradient(batch, ps, x, target, _coupled_loss) == ref

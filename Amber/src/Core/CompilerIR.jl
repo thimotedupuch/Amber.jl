@@ -78,6 +78,15 @@ struct ResistorBatch{T, P} <: AbstractCompiledBatch
     locators::Vector{DeviceLocator}
 end
 
+function _batch_with_parameters(b::PrimitiveBatch{K,N}, params) where {K,N}
+    return PrimitiveBatch{K,N,eltype(params)}(b.terminals,params,b.residual_slots,
+        b.jacobian_slots,b.branch_unknowns,b.control_unknowns,b.state_unknowns,b.locators)
+end
+function _batch_with_parameters(b::ResistorBatch, params, conductance=[inv(p.value) for p in params])
+    return ResistorBatch(b.p,b.n,conductance,params,
+        b.residual_slots,b.jacobian_slots,b.locators)
+end
+
 _batch_kind(::ResistorBatch) = :resistor
 _batch_kind(::PrimitiveBatch{Val{K}}) where {K} = K
 
@@ -513,7 +522,7 @@ function _updated_batch(batch::ResistorBatch, design, parameter, indices, value;
         end
         conductance[index] = converted_conductance; parameters[index] = updated_parameters
     end
-    return ResistorBatch(batch.p, batch.n, conductance, parameters, batch.residual_slots, batch.jacobian_slots, batch.locators)
+    return _batch_with_parameters(batch, parameters, conductance)
 end
 
 
@@ -563,10 +572,7 @@ function _updated_batch(batch::PrimitiveBatch{K, N, P}, design, parameter, indic
             throw(ParameterUpdateError(path(), parameter, P, typeof(value)))
         end
     end
-    return PrimitiveBatch{K, N, P}(
-        batch.terminals, values, batch.residual_slots, batch.jacobian_slots,
-        batch.branch_unknowns, batch.control_unknowns, batch.state_unknowns, batch.locators
-    )
+    return _batch_with_parameters(batch, values)
 end
 
 # Tagged, length-delimited parameter data avoids formatting large arrays of
