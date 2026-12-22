@@ -1,30 +1,48 @@
+function _wire_oscillator!(b, x, y, gnd, name, frequency, amplitude)
+    ω = 2π * frequency
+    controls = ((x, gnd), (y, gnd))
+    for (i, node) in enumerate((x, y))
+        j = 3-i
+        rotation = i == 1 ? -ω : ω
+        radius_error(v) = 2 - (v[1]^2 + v[2]^2) / amplitude^2
+        current(v, _) = ω * radius_error(v) * v[i] + rotation * v[j]
+        function gradient(v, _)
+            direct = ω * (radius_error(v) - 2v[i]^2 / amplitude^2)
+            cross = rotation - 2ω * v[i] * v[j] / amplitude^2
+            return i == 1 ? (direct, cross, 0.0, 0.0) : (cross, direct, 0.0, 0.0)
+        end
+        Amber.add!(b, Amber.capacitor(node, gnd; value=1, initial_voltage=i == 1 ? amplitude : 0);
+            name=Symbol(name, :_C_, i))
+        Amber.add!(b, Amber.conductance(node, gnd; value=ω); name=Symbol(name, :_bias_, i))
+        Amber.add!(b, Amber.behavioral_current_source(controls, gnd, node; current, gradient);
+            name=Symbol(name, :_osc_, i))
+    end
+    return nothing
+end
+
 """
     Oscillator(; frequency, amplitude=1)
 
-Generate `amplitude*sin(2π*frequency*t + phase)` at time `t` in seconds.
-This phase model assumes a steady amplitude and ignores startup transients.
-Electrical assembly uses an ideal waveform voltage source with zero phase.
+Wire a free-running two-state oscillator with radial amplitude stabilization.
+The capacitor initial conditions seed a sinusoid at the nominal frequency.
 """
 function Oscillator(; frequency, amplitude=1)
     frequency = _dynamic_positive(frequency, "frequency")
-    isfinite(amplitude) && amplitude >= 0 || throw(ArgumentError("invalid amplitude"))
-    evaluate(t; phase=0) = amplitude .* sin.(2π .* frequency .* t .+ phase)
+    amplitude = _dynamic_positive(amplitude, "amplitude")
     function build(b, inputs, outputs, gnd, name)
         _dynamic_ports(inputs, outputs, 0, 1)
-        Amber.add!(b, Amber.voltage_source(only(outputs), gnd; waveform=t -> evaluate(t));
-            name=Symbol(name, :_waveform))
-        return nothing
+        y = Amber.node!(b, Symbol(name, :_quadrature))
+        return _wire_oscillator!(b, only(outputs), y, gnd, name, frequency, amplitude)
     end
-    return AnalogBlock(:Oscillator, (; frequency, amplitude, ninputs=0, noutputs=1), evaluate; build)
+    return AnalogBlock(:Oscillator, (; frequency, amplitude, ninputs=0, noutputs=1); build)
 end
 
 """
     CoupledOscillators(oscillators, couplings)
 
-Advance a Kuramoto phase network one forward Euler step. `couplings[i,j]`
-sets the influence of oscillator j on i in radians per second.
-Call `block(; dt, state=zeros(n), drive=zeros(n))` with optional phase-rate
-drive. The return value contains `output` (waveforms) and `state` (phases).
+Connect two-state oscillators through diffusive transconductance coupling on
+both oscillator coordinates. Each row gives the incoming coupling strengths.
+One external voltage input injects current into each oscillator's first state.
 """
 function CoupledOscillators(oscillators, couplings)
     blocks = collect(oscillators)
@@ -34,91 +52,71 @@ function CoupledOscillators(oscillators, couplings)
     K = float.(Matrix(couplings))
     size(K) == (n, n) || throw(DimensionMismatch("invalid coupling size"))
     all(isfinite, K) || throw(ArgumentError("couplings must be finite"))
-    ω = [2π * b.params.frequency for b in blocks]
-    amplitude = [b.params.amplitude for b in blocks]
-    function evaluate(; dt, state=zeros(n), drive=zeros(n))
-        dt = _dynamic_positive(dt, "time step")
-        phase = _dynamic_vector(state)
-        rate = _dynamic_vector(drive)
-        length(phase) == length(rate) == n || throw(DimensionMismatch("invalid oscillator state or drive"))
-        next = [mod2pi(phase[i] + dt * (ω[i] + rate[i] +
-            sum(K[i,j] * sin(phase[j] - phase[i]) for j in 1:n))) for i in 1:n]
-        return (; output=amplitude .* sin.(next), state=next)
+    function build(b, inputs, outputs, gnd, name)
+        _dynamic_ports(inputs, outputs, n, n)
+        quadrature = [Amber.node!(b, Symbol(name, :_quadrature_, i)) for i in 1:n]
+        for i in 1:n
+            p = blocks[i].params
+            _wire_oscillator!(b, outputs[i], quadrature[i], gnd, Symbol(name, :_, i), p.frequency, p.amplitude)
+            Amber.add!(b, Amber.transconductance(inputs[i], gnd, gnd, outputs[i]; gm=1);
+                name=Symbol(name, :_drive_, i))
+            for j in 1:n
+                (i == j || iszero(K[i,j])) && continue
+                for (k, nodes) in enumerate((outputs, quadrature))
+                    Amber.add!(b, Amber.transconductance(nodes[j], nodes[i], gnd, nodes[i]; gm=K[i,j]);
+                        name=Symbol(name, :_coupling_, i, :_, j, :_, k))
+                end
+            end
+        end
+        return nothing
     end
-    evaluate(drive; kwargs...) = evaluate(; drive, kwargs...)
-    return AnalogBlock(:CoupledOscillators, (; oscillators=blocks, couplings=K, ninputs=n, noutputs=n), evaluate)
+    return AnalogBlock(:CoupledOscillators, (; oscillators=blocks, couplings=K, ninputs=n, noutputs=n); build)
 end
 
 """
     PhaseDetector(; gain=1)
 
-Return `gain*sin(a-b)` for two input phases in radians. Electrical assembly
-interprets each input voltage as a phase in radians.
+Wire a phase comparator producing `gain*sin(a-b)`, with voltage-encoded
+phases in radians.
 """
 function PhaseDetector(; gain=1)
     isfinite(gain) || throw(ArgumentError("gain must be finite"))
-    evaluate(a, b) = gain * sin(a - b)
-    evaluate(input) = evaluate(input...)
     function build(b, inputs, outputs, gnd, name)
         _dynamic_ports(inputs, outputs, 2, 1)
         controls = ((inputs[1], gnd), (inputs[2], gnd))
-        voltage(v, _) = evaluate(v[1], v[2])
+        voltage(v, _) = gain * sin(v[1] - v[2])
         function gradient(v, _)
             slope = gain * cos(v[1] - v[2])
-            return (slope, -slope, zero(slope), zero(slope))
+            return (slope, -slope, 0.0, 0.0)
         end
         Amber.add!(b, Amber.behavioral_voltage_source(controls, only(outputs), gnd; voltage, gradient);
             name=Symbol(name, :_detector))
         return nothing
     end
-    return AnalogBlock(:PhaseDetector, (; gain, ninputs=2, noutputs=1), evaluate; build)
+    return AnalogBlock(:PhaseDetector, (; gain, ninputs=2, noutputs=1); build)
 end
 
-_phase_order(phases) = abs(sum(cis, phases)) / length(phases)
-
-"""
-    SynchronizationLayer(oscillators; readout)
-
-Advance a coupled oscillator block and read out its phases. By default the
-readout is the magnitude of the mean unit phasor, ranging from zero to one.
-"""
-function SynchronizationLayer(oscillators; readout=_phase_order)
-    function evaluate(args...; kwargs...)
-        result = oscillators(args...; kwargs...)
-        return (; output=readout(result.state), state=result.state)
-    end
-    return AnalogBlock(:SynchronizationLayer, (; oscillators, readout), evaluate)
+function _reservoir(kind, network, readout)
+    combined = readout === identity ? network : Sequential(network, readout)
+    return _dynamic_wrapper(kind, combined; params=(; readout))
 end
 
-function _reservoir(kind, network, activation, readout)
-    function evaluate(args...; kwargs...)
-        result = network(args...; kwargs...)
-        if result isa NamedTuple && haskey(result, :output) && haskey(result, :state)
-            return (; output=readout(activation.(result.output)), state=result.state)
-        end
-        return readout(activation.(result))
-    end
-    return AnalogBlock(kind, (; network, activation, readout), evaluate)
-end
+"""Wire coupled oscillators and a caller-supplied electrical synchronization readout."""
+SynchronizationLayer(oscillators; readout) = _reservoir(:SynchronizationLayer, oscillators, readout)
 
-"""
-    Reservoir(network; readout=identity)
+"""Expose a wired dynamical network with an optional electrical readout block."""
+Reservoir(network; readout=identity) = _reservoir(:Reservoir, network, readout)
 
-Apply a readout to a driven network's output. When the network returns
-`(; output, state)`, preserve its state for the next update.
-"""
-Reservoir(network; readout=identity) = _reservoir(:Reservoir, network, identity, readout)
+"""Expose an electrical RC reservoir's relaxation features."""
+RCReservoir(network; readout=identity) = _reservoir(:RCReservoir, network, readout)
 
-"""Apply a readout to the relaxation features of an RC network."""
-RCReservoir(network; readout=identity) = _reservoir(:RCReservoir, network, identity, readout)
+"""Expose an electrical RLC reservoir's mode responses."""
+RLCReservoir(network; readout=identity) = _reservoir(:RLCReservoir, network, readout)
 
-"""Apply a readout to the mode responses of an RLC network."""
-RLCReservoir(network; readout=identity) = _reservoir(:RLCReservoir, network, identity, readout)
+"""Wire a nonlinear electrical activation block between the reservoir and its readout."""
+NonlinearReservoir(network; activation, readout=identity) =
+    _reservoir(:NonlinearReservoir, Sequential(network, activation), readout)
 
-"""Apply an elementwise activation to the network output before the readout."""
-NonlinearReservoir(network; activation=tanh, readout=identity) =
-    _reservoir(:NonlinearReservoir, network, activation, readout)
-
-"""Apply a readout to the waveform features of a coupled oscillator network."""
+"""Expose an electrical oscillator network with an optional readout block."""
 OscillatorReservoir(oscillators; readout=identity) =
-    _reservoir(:OscillatorReservoir, oscillators, identity, readout)
+    _reservoir(:OscillatorReservoir, oscillators, readout)

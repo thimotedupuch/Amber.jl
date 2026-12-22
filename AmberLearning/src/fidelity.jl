@@ -1,7 +1,7 @@
 """
     realize(block, level; parameters=nothing, factory=nothing, drive=true)
 
-Select a realization. Use `:mathematical` for the evaluation callable,
+Select a realization. Only dedicated CircuitLayer kernels support :mathematical,
 `:behavioral` for the model object, or `:electrical` for an Amber design
 assembled with `compose_electrical`.
 
@@ -50,7 +50,8 @@ function _fidelity_rebuild(block::CircuitLayer, values)
                         trainable=block.trainable)
 end
 
-_mathematical_realization(block::Union{AnalogBlock,CircuitLayer}) = compose_functional(block)
+_mathematical_realization(block::CircuitLayer) = x -> block.simulate(x, block.nominal)
+_mathematical_realization(::AnalogBlock) = throw(ArgumentError("analog blocks require an Amber analysis"))
 
 """
     map_parameters(source, destination, parameters; mapping=(;))

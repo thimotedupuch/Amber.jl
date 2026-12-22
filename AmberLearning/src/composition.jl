@@ -1,34 +1,18 @@
 _nodes(b, prefix, n) = [Amber.node!(b, Symbol(prefix, "_", i)) for i in 1:n]
 _inwidth(m) = ports(m).input.channels
 _outwidth(m) = ports(m).output.channels
-_one_or_many(xs) = length(xs) == 1 ? only(xs) : xs
-_as_channels(x::Number) = [x]
-_as_channels(x) = collect(x)
-
-_apply(m,x) = m(x)
-_apply(m::CircuitLayer,x) = m.simulate(x,m.nominal)
-function _apply(m::AnalogBlock,x)
-    if m.kind in (:DifferentialDecoder,:AnalogMultiplier,:VoltageControlledConductance,:AnalogGate,:SampleAndHold,:PhaseDetector)
-        return m(x...)
-    elseif m.kind in (:PassiveCrossbar,:SparseCrossbar,:ProgrammableCrossbar)
-        return m(x,zeros(eltype(x),_outwidth(m)))
-    end
-    m(x)
-end
-
-function _composite(kind, params, interfaces, evaluate, build, mode)
-    mode in (:functional,:electrical) || throw(ArgumentError("unknown composition mode"))
-    m = AnalogBlock(kind, (; params..., interfaces, mode), evaluate; build)
-    mode === :functional ? m : compose_electrical(m)
+function _composite(kind, params, interfaces, build, mode)
+    mode in (:block,:electrical) || throw(ArgumentError("expected :block or :electrical"))
+    m = AnalogBlock(kind, (; params..., interfaces); build)
+    mode === :block ? m : compose_electrical(m)
 end
 
 """
-    Sequential(stages...; mode=:functional)
+    Sequential(stages...; mode=:block)
 
-Cascade unary functions or blocks. Electrical mode returns a single Amber
-design with shared intermediate nodes. Functional mode returns a callable.
+Cascade stages on shared nodes. Use mode=:electrical to finish the design.
 """
-function Sequential(stages...; mode=:functional)
+function Sequential(stages...; mode=:block)
     isempty(stages) && throw(ArgumentError("missing stages"))
     for (a,b) in zip(stages, Base.tail(stages))
         _outwidth(a) == _inwidth(b) || throw(DimensionMismatch("stage widths differ"))
@@ -42,16 +26,15 @@ function Sequential(stages...; mode=:functional)
         end
     end
     interfaces = (input=ports(first(stages)).input, output=ports(last(stages)).output)
-    _composite(:Sequential,(; stages),interfaces,x -> foldl((y,f)->_apply(f,y),stages; init=x),build,mode)
+    _composite(:Sequential,(; stages),interfaces,build,mode)
 end
 
 """
-    Parallel(branches...; mode=:functional)
+    Parallel(branches...; mode=:block)
 
-Drive all branches from the same input. Functional evaluation returns a tuple.
-Electrical mode shares input nodes and concatenates output terminals.
+Share input nodes and concatenate the output terminals of all branches.
 """
-function Parallel(branches...; mode=:functional)
+function Parallel(branches...; mode=:block)
     isempty(branches) && throw(ArgumentError("missing branches"))
     input = ports(first(branches)).input
     all(m -> _inwidth(m)==input.channels, branches) || throw(DimensionMismatch("parallel inputs"))
@@ -64,34 +47,24 @@ function Parallel(branches...; mode=:functional)
         end
     end
     output = Port(:output; channels=sum(_outwidth,branches),quantity=ports(first(branches)).output.quantity)
-    _composite(:Parallel,(; branches),(; input,output),x->map(f->_apply(f,x),branches),build,mode)
+    _composite(:Parallel,(; branches),(; input,output),build,mode)
 end
 
 """
-    Feedback(forward, return_path; polarity=:negative, atol=1e-9, maxiter=1000)
+    Feedback(forward, return_path; polarity=:negative)
 
-Close a scalar voltage loop. Functional evaluation iterates from zero until
-successive outputs agree. Electrical assembly uses a series controlled source.
+Close a scalar voltage loop using a series controlled source.
 """
-function Feedback(forward, return_path; polarity=:negative, atol=1e-9, maxiter=1000)
+function Feedback(forward, return_path; polarity=:negative)
     polarity in (:positive,:negative) || throw(ArgumentError("unknown polarity"))
     sign = polarity === :positive ? 1 : -1
-    function evaluate(x)
-        y = zero(x)
-        for _ in 1:maxiter
-            next = forward(x + sign*return_path(y))
-            isapprox(y,next; atol, rtol=0) && return next
-            y = next
-        end
-        error("feedback did not converge")
-    end
     function build(b,ins,outs,g,name)
         u,r = _nodes(b,name,2)
         _wire!(forward,b,[u],outs,g,Symbol(name,:_forward))
         _wire!(return_path,b,outs,[r],g,Symbol(name,:_return))
         Amber.add!(b,Amber.voltage_controlled_voltage_source(r,g,u,only(ins); gain=sign); name)
     end
-    AnalogBlock(:Feedback,(; forward,return_path,polarity),evaluate; build)
+    AnalogBlock(:Feedback,(; forward,return_path,polarity); build)
 end
 
 """
@@ -108,34 +81,41 @@ function Residual(branch; summation=:voltage)
             _wire!(branch,b,ins,[y],g,Symbol(name,:_stage))
             Amber.add!(b,Amber.voltage_controlled_voltage_source(y,g,only(outs),only(ins); gain=1.0); name)
         else
-            _wire!(branch,b,ins,outs,g,Symbol(name,:_stage))
-            Amber.add!(b,Amber.voltage_source(only(ins),only(outs); dc=0.0); name)
+            sense = Amber.add!(b,Amber.voltage_source(only(ins),g;dc=0.0);
+                               name=Symbol(name,:_sense))
+            node = Amber.node!(b,Symbol(name,:_branch))
+            for (i,pin) in enumerate((node,only(outs)))
+                Amber.add!(b,Amber.current_controlled_current_source(sense,g,pin;gain=1.0);
+                           name=Symbol(name,:_copy_,i))
+            end
+            _wire!(branch,b,[node],outs,g,Symbol(name,:_stage))
         end
     end
     interfaces = (input=Port(:input;quantity=summation),output=Port(:output;quantity=summation))
-    AnalogBlock(:Residual,(; branch,summation,interfaces),x->x+branch(x); build)
+    AnalogBlock(:Residual,(; branch,summation,interfaces); build)
 end
 
 """
-    ArrayBlock(block, shape; shared=true)
+    ArrayBlock(block, shape; shared=false)
 
-Map a scalar block over an array in column-major order. Shared replicas
-reuse the same model object. Physical component copies have separate names.
+Replicate a scalar circuit in column-major order. Each instance has distinct
+components. Sharing requires an explicit control network.
 """
-function ArrayBlock(block, shape; shared=true)
+function ArrayBlock(block, shape; shared=false)
     dims = shape isa Integer ? (shape,) : Tuple(shape)
-    all(>(0),dims) || throw(ArgumentError("invalid array shape"))
-    copies = [shared ? block : deepcopy(block) for _ in 1:prod(dims)]
-    function evaluate(x)
-        size(x)==dims || throw(DimensionMismatch("array input"))
-        reshape(map((m,v)->m(v),copies,vec(x)),dims)
-    end
+    !isempty(dims) && all(d -> d isa Integer && d > 0,dims) || throw(ArgumentError("invalid array shape"))
+    shared && throw(ArgumentError("use explicit common control nodes for physical sharing"))
+    _inwidth(block) == _outwidth(block) == 1 || throw(DimensionMismatch("expected scalar block"))
+    copies = fill(block,prod(dims))
     function build(b,ins,outs,g,name)
         for (i,m) in enumerate(copies)
             _wire!(m,b,[ins[i]],[outs[i]],g,Symbol(name,"_",i))
         end
     end
-    AnalogBlock(:ArrayBlock,(; copies,shared,nin=length(copies),nout=length(copies)),evaluate; build)
+    interface = ports(block)
+    interfaces = (input=Port(:input;channels=length(copies),quantity=interface.input.quantity),
+                  output=Port(:output;channels=length(copies),quantity=interface.output.quantity))
+    AnalogBlock(:ArrayBlock,(; block,dims,interfaces); build)
 end
 
 """
@@ -143,9 +123,7 @@ end
 
 Use named tuples of blocks and matching connections. Each connection is a
 pair of input and output net-name tuples. External ports are specified by
-`(inputs=..., outputs=...)`. The net :gnd is reserved for ground. Functional
-evaluation requires an acyclic graph with one driver per net. Electrical
-assembly permits feedback and shared nodes.
+`(inputs=..., outputs=...)`. The net :gnd is reserved for ground. Electrical nodes may have multiple branches and feedback.
 """
 function Network(blocks::NamedTuple, connections; ports)
     inputs, outputs = Tuple(ports.inputs), Tuple(ports.outputs)
@@ -166,27 +144,7 @@ function Network(blocks::NamedTuple, connections; ports)
             _wire!(m,b,[node(k) for k in src],[node(k) for k in dst],g,Symbol(name,"_",key))
         end
     end
-    function evaluate(x)
-        values = _as_channels(x)
-        length(values)==length(inputs) || throw(DimensionMismatch("external input"))
-        nets = Dict{Symbol,Any}(zip(inputs,values))
-        nets[:gnd] = 0
-        todo = collect(keys(blocks))
-        while !isempty(todo)
-            i = findfirst(k->all(n->haskey(nets,n),first(connections[k])),todo)
-            isnothing(i) && throw(ArgumentError("cycle or undriven input"))
-            key = popat!(todo,i)
-            src,dst = connections[key]
-            y = _as_channels(isempty(src) ? blocks[key]() : _apply(blocks[key],_one_or_many([nets[n] for n in src])))
-            length(y)==length(dst) || throw(DimensionMismatch("block output"))
-            for (n,v) in zip(dst,y)
-                haskey(nets,n) && throw(ArgumentError("multiple drivers on $n"))
-                nets[n] = v
-            end
-        end
-        _one_or_many([nets[k] for k in outputs])
-    end
-    AnalogBlock(:Network,(; blocks,connections,ports,nin=length(inputs),nout=length(outputs)),evaluate; build)
+    AnalogBlock(:Network,(; blocks,connections,ports,nin=length(inputs),nout=length(outputs)); build)
 end
 
 """
@@ -212,7 +170,5 @@ function compose_electrical(m::Union{AnalogBlock,CircuitLayer}; drive=true)
     Amber.finish(b)
 end
 
-"""Return a callable for independent functional evaluation of a model or sequence."""
-compose_functional(m::AnalogBlock) = m.evaluate
-compose_functional(ms::Union{Tuple,AbstractVector}) = Sequential(ms...).evaluate
-compose_functional(m::CircuitLayer) = x -> _apply(m,x)
+"""Build a standalone Amber design for a circuit block."""
+amber_circuit(block::AnalogBlock; kwargs...) = compose_electrical(block; kwargs...)

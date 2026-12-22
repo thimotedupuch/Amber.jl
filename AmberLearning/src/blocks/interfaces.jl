@@ -6,7 +6,7 @@ Isolate successive stages with specified input and output impedances.
 function Buffer(; input_impedance=Inf, output_impedance=0)
     input_impedance > 0 && isfinite(output_impedance) && output_impedance >= 0 ||
         throw(ArgumentError("invalid buffer impedance"))
-    return AnalogBlock(:Buffer, (; input_impedance, output_impedance), identity;
+    return AnalogBlock(:Buffer, (; input_impedance, output_impedance);
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, 1, 1)
             input, out = only(inputs), only(outputs)
@@ -26,9 +26,7 @@ Scale a voltage over a specified bandwidth in hertz.
 function Amplifier(gain; bandwidth=Inf)
     gain = float(gain)
     bandwidth > 0 || throw(ArgumentError("bandwidth must be positive"))
-    return AnalogBlock(:Amplifier, (; gain, bandwidth),
-        (x; frequency=0) -> iszero(frequency) || isinf(bandwidth) ? gain .* x :
-            gain .* x ./ (1 + im * frequency / bandwidth);
+    return AnalogBlock(:Amplifier, (; gain, bandwidth);
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, 1, 1)
             out = only(outputs)
@@ -58,7 +56,7 @@ end
 Convert a differential voltage into a branch current with gain in siemens.
 """
 function Transconductance(gm)
-    return AnalogBlock(:Transconductance, (; gm), (p, n=0) -> gm .* (p .- n);
+    return AnalogBlock(:Transconductance, (; gm);
         build=(b, inputs, outputs, gnd, name) -> begin
             length(inputs) in (1, 2) && length(outputs) == 1 ||
                 throw(DimensionMismatch("expected one or two controls and one output"))
@@ -102,8 +100,7 @@ LevelShifter(offset) = _static_unary(:LevelShifter, (; offset), x -> x + offset,
 Represent a single-ended voltage as a balanced pair around a common mode.
 """
 function DifferentialEncoder(; common_mode=0)
-    return AnalogBlock(:DifferentialEncoder, (; common_mode),
-        x -> (common_mode .+ x ./ 2, common_mode .- x ./ 2);
+    return AnalogBlock(:DifferentialEncoder, (; common_mode);
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, 1, 2)
             cm = Amber.node!(b, Symbol(name, :_cm))
@@ -121,7 +118,7 @@ end
 Recover a single-ended signal from the voltage difference of a pair.
 """
 function DifferentialDecoder(; gain=1)
-    return AnalogBlock(:DifferentialDecoder, (; gain), (p, n) -> gain .* (p .- n);
+    return AnalogBlock(:DifferentialDecoder, (; gain);
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, 2, 1)
             _static_vcvs!(b, inputs[1], inputs[2], only(outputs), gnd, gain, name)
@@ -135,10 +132,7 @@ Join current branches at a summing node with explicit current orientation.
 """
 function CurrentSum(channels::Integer)
     _static_positive((channels,))
-    return AnalogBlock(:CurrentSum, (; channels), x -> begin
-        size(x, 1) == channels || throw(DimensionMismatch("current channel count differs"))
-        x isa AbstractVector ? sum(x) : sum(x; dims=1)
-    end; build=(b, inputs, outputs, gnd, name) -> begin
+    return AnalogBlock(:CurrentSum, (; channels); build=(b, inputs, outputs, gnd, name) -> begin
         _static_arity(inputs, outputs, channels, 1)
         for (i, pin) in enumerate(inputs)
             Amber.add!(b, Amber.voltage_source(pin, only(outputs); dc=0);
@@ -155,7 +149,7 @@ Combine voltages through a weighted summing stage.
 function VoltageSum(weights::AbstractVector)
     weights = copy(weights)
     isempty(weights) && throw(ArgumentError("expected at least one summing weight"))
-    return AnalogBlock(:VoltageSum, (; weights), x -> transpose(weights) * x;
+    return AnalogBlock(:VoltageSum, (; weights);
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, length(weights), 1)
             reference = gnd
@@ -174,7 +168,7 @@ Distribute one signal to multiple loads with optional isolation.
 """
 function Splitter(outputs::Integer; buffered=true)
     _static_positive((outputs,))
-    return AnalogBlock(:Splitter, (; outputs, buffered), x -> ntuple(_ -> x, outputs);
+    return AnalogBlock(:Splitter, (; outputs, buffered);
         build=(b, inputs, sinks, gnd, name) -> begin
             _static_arity(inputs, sinks, 1, outputs)
             for (i, out) in enumerate(sinks)
@@ -206,7 +200,7 @@ Distribute operating-point voltages and currents across stages.
 """
 function BiasNetwork(branches)
     branches = Tuple(branches)
-    return AnalogBlock(:BiasNetwork, (; branches), () -> map(branch -> branch(), branches);
+    return AnalogBlock(:BiasNetwork, (; branches);
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, 0, length(branches))
             for (i, branch) in enumerate(branches)
@@ -234,7 +228,7 @@ function _static_vcvs!(b, cp, cn, output, reference, gain, name)
 end
 
 function _static_current_control(kind, params, gain; voltage=false)
-    return AnalogBlock(kind, params, x -> gain .* x;
+    return AnalogBlock(kind, params;
         build=(b, inputs, outputs, gnd, name) -> begin
             _static_arity(inputs, outputs, 1, 1)
             sensor = Amber.add!(b, Amber.voltage_source(only(inputs), gnd; dc=0);

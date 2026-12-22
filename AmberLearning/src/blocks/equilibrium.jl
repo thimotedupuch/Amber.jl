@@ -1,79 +1,70 @@
-"""
-    EquilibriumLayer(network; readout=identity)
-
-Measure the DC operating point of an Amber network. A callable network may
-produce an Amber circuit from its inputs or directly return an equilibrium
-value. Dynamic stability requires a separate check.
-"""
-function EquilibriumLayer(network; readout=identity)
-    function evaluate(args...; kwargs...)
-        result = if network isa Union{Amber.AbstractCircuitDefinition, Amber.AbstractCompiledCircuit}
-            isempty(args) || throw(ArgumentError("pass input sources through a circuit factory"))
-            Amber.operating_point(network; kwargs...)
-        else
-            generated = network(args...; kwargs...)
-            if generated isa Union{Amber.AbstractCircuitDefinition, Amber.AbstractCompiledCircuit}
-                Amber.operating_point(generated)
-            else
-                generated
-            end
-        end
-        return readout(result)
-    end
-    return AnalogBlock(:EquilibriumLayer, (; network, readout), evaluate)
+function _dynamic_wrapper(kind, network; params=(;))
+    network isa AnalogBlock || throw(ArgumentError("provide a wired AnalogBlock"))
+    interface = ports(network)
+    return AnalogBlock(kind, merge(params, (; network, interfaces=interface,
+        ninputs=interface.input.channels, noutputs=interface.output.channels)); build=network.build)
 end
 
 """
-    HopfieldLayer(weights; activation=tanh)
+    EquilibriumLayer(network; readout=identity)
 
-Require symmetric recurrent weights. Call with an initial vector and optional
-`bias`, `steps`, and `tolerance` keywords. Update neurons sequentially and
-stop when a complete sweep changes the state by at most the tolerance.
+Wire an electrical network for DC analysis. For a different readout, compose
+the network with an electrical readout block before wrapping it.
 """
-function HopfieldLayer(weights; activation=tanh)
+function EquilibriumLayer(network; readout=identity)
+    readout === identity || throw(ArgumentError("compose an electrical readout block with the network"))
+    return _dynamic_wrapper(:EquilibriumLayer, network)
+end
+
+"""
+    HopfieldLayer(weights; activation=tanh, derivative)
+
+Build a recurrent network of leaky capacitive neurons with voltage inputs that
+supply additive bias. Each neuron receives the sum of its weighted neighbors
+through transconductances. A local current law applies `activation` to the sum.
+"""
+function HopfieldLayer(weights; activation=tanh, derivative=x -> _local_slope(activation, x))
     W = float.(Matrix(weights))
     n = size(W, 1)
     n > 0 && LinearAlgebra.issymmetric(W) && all(isfinite, W) ||
         throw(ArgumentError("expected finite symmetric weights"))
-    function evaluate(input; bias=zeros(n), steps=100, tolerance=1e-8)
-        x = float.(_dynamic_vector(input))
-        length(x) == n && length(bias) == n || throw(DimensionMismatch("invalid input or bias"))
-        steps isa Integer && steps >= 0 && isfinite(tolerance) && tolerance >= 0 ||
-            throw(ArgumentError("invalid iteration controls"))
-        for _ in 1:steps
-            change = 0.0
-            for i in 1:n
-                next = activation(LinearAlgebra.dot(view(W, i, :), x) + bias[i])
-                change = max(change, abs(next - x[i]))
-                x[i] = next
+    function build(b, inputs, outputs, gnd, name)
+        _dynamic_ports(inputs, outputs, n, n)
+        for i in 1:n
+            sum_node = Amber.node!(b, Symbol(name, :_sum_, i))
+            Amber.add!(b, Amber.resistor(sum_node, gnd; value=1); name=Symbol(name, :_load_, i))
+            Amber.add!(b, Amber.transconductance(inputs[i], gnd, gnd, sum_node; gm=1);
+                name=Symbol(name, :_bias_, i))
+            for j in 1:n
+                iszero(W[i,j]) && continue
+                Amber.add!(b, Amber.transconductance(outputs[j], gnd, gnd, sum_node; gm=W[i,j]);
+                    name=Symbol(name, :_weight_, i, :_, j))
             end
-            change <= tolerance && break
+            Amber.add!(b, Amber.resistor(outputs[i], gnd; value=1); name=Symbol(name, :_leak_, i))
+            Amber.add!(b, Amber.capacitor(outputs[i], gnd; value=1); name=Symbol(name, :_C_, i))
+            current(v, _) = activation(v[1])
+            gradient(v, _) = (derivative(v[1]), 0.0, 0.0, 0.0)
+            Amber.add!(b, Amber.behavioral_current_source(((sum_node, gnd),), gnd,
+                outputs[i]; current, gradient); name=Symbol(name, :_activation_, i))
         end
-        return x
+        return nothing
     end
-    return AnalogBlock(:HopfieldLayer, (; weights=W, activation, ninputs=n, noutputs=n), evaluate)
+    return AnalogBlock(:HopfieldLayer, (; weights=W, activation, ninputs=n, noutputs=n); build)
 end
 
 """
     EnergyBasedLayer(network; energy)
 
-Run a callable equilibrium network and return its measured equilibrium and
-`energy(equilibrium)` in a named tuple.
+Wire an electrical network whose equilibrium is associated with `energy`.
+Keep the energy expression as analysis metadata.
 """
-function EnergyBasedLayer(network; energy)
-    function evaluate(args...; kwargs...)
-        equilibrium = network(args...; kwargs...)
-        return (; equilibrium, energy=energy(equilibrium))
-    end
-    return AnalogBlock(:EnergyBasedLayer, (; network, energy), evaluate)
-end
+EnergyBasedLayer(network; energy) = _dynamic_wrapper(:EnergyBasedLayer, network; params=(; energy))
 
 """
     AssociativeMemory(patterns; dynamics=nothing)
 
-Learn symmetric Hebbian weights from a matrix of bipolar patterns (one
-pattern per column). By default use sequential bipolar threshold updates.
-A custom `dynamics(weights)` may return the retrieval callable.
+Wire a Hopfield network with Hebbian weights from bipolar pattern columns.
+A custom `dynamics(weights)` must return an electrical block.
 """
 function AssociativeMemory(patterns; dynamics=nothing)
     P = float.(Matrix(patterns))
@@ -84,7 +75,6 @@ function AssociativeMemory(patterns; dynamics=nothing)
     for i in 1:n
         W[i, i] = 0
     end
-    model = isnothing(dynamics) ? HopfieldLayer(W; activation=x -> x >= 0 ? 1 : -1) : dynamics(W)
-    evaluate(args...; kwargs...) = model(args...; kwargs...)
-    return AnalogBlock(:AssociativeMemory, (; patterns=P, weights=W, dynamics, ninputs=n, noutputs=n), evaluate)
+    network = isnothing(dynamics) ? HopfieldLayer(W; activation=x -> tanh(4x)) : dynamics(W)
+    return _dynamic_wrapper(:AssociativeMemory, network; params=(; patterns=P, weights=W, dynamics))
 end

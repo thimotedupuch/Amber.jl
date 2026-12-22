@@ -37,30 +37,35 @@ also be compiled with the optional Reactant extension.
 
 ## Analog blocks
 
-All blocks belong directly to AmberLearning. The series RLC layer is
-`Resonator(dt; R, L, C)` and the signed conductance array is
-`DifferentialCrossbar(plus, minus)`. Use `TeacherReference` for training
-targets. `Reference` denotes an electrical reference.
+Every constructor in `src/blocks` returns a circuit recipe. An `AnalogBlock`
+has a mandatory builder and cannot evaluate an input signal. `Amber.add!`
+connects it to the caller's nodes with explicit inputs, outputs, ground and
+instance name. `amber_circuit` or `compose_electrical` builds an Amber design
+with independent input drives by default. `AmberLayer` accepts a block
+directly and assembles it before selecting probes and trainable parameters.
 
-Blocks are callable models. The individual docstrings specify signal conventions,
-state updates and units. Physical values use SI units unless otherwise specified.
-Functional composition evaluates models independently. Electrical composition
-requires a circuit builder for every stage and preserves shared nodes and loading.
-A model without a builder supports functional evaluation only. Detailed device
-and fabrication models require a circuit-specific realization factory.
+Sequential, parallel and feedback connections share electrical nodes. Current
+outputs need a physical load or current sensor. No automatic isolation is
+inserted. Some stages use ideal controlled sources or local behavioral device
+laws. Amber solves their coupled equations, including storage and loading.
+These abstractions do not by themselves predict transistor area or supply power.
+
+`Resonator(R, L, C)` and `DifferentialCrossbar(plus, minus)` construct
+circuits. Dedicated numerical kernels outside the block library are available
+separately as `rlc_layer(dt)` and `crossbar_layer(plus, minus)`.
+The former functional composition API has been removed.
 
 ## Parameter sharing
 
-A functional array can reuse the same block object. Electrical array assembly
-creates separately named components. Equal nominal values alone do not keep
-those components tied during training or fabrication.
+Electrical arrays have separately named components. Equal nominal values do
+not tie components during training or fabrication. ArrayBlock rejects implicit
+sharing. Use explicit control nets to distribute a common voltage.
 
-For 1D and 2D cross-correlation, specify the input shape to assemble an
-electrical model. One independent voltage source per kernel tap distributes a
-common control voltage to the multipliers at every applicable position. Each
-output sums the resulting transconductance currents into a 1 kΩ load. The
-number of control sources scales with kernel size, while the multipliers and
-routing scale with the number of tap uses. The adjoint of each source collects
-contributions from all those uses. The functional calculation assumes unloaded
-outputs. Ideal control buses omit routing resistance, parasitic capacitance,
-device mismatch, control input current and the cost of driving the bus.
+The 1D and 2D cross-correlation circuits require an input shape. One
+independent voltage source per kernel tap distributes a common control
+voltage to all multipliers using that tap. Each output sums transconductance
+currents into a 1 kΩ load. The number of control sources scales with kernel
+size, while multipliers and routing scale with the number of tap uses.
+Each source's adjoint collects contributions from all its uses. Ideal control
+buses omit routing resistance, parasitic capacitance, device mismatch,
+control input current and the cost of driving the bus.

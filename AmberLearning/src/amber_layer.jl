@@ -109,3 +109,6 @@ function _predict(m::AmberLayer, ps, x)
 end
 
 (m::AmberLayer)(x, ps, st) = _predict(m, ps, x), st
+
+"""Assemble a block with independent drives before selecting Amber parameters and probes."""
+AmberLayer(block::AnalogBlock; kwargs...) = AmberLayer(compose_electrical(block); kwargs...)

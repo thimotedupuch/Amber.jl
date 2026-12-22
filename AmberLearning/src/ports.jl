@@ -67,9 +67,9 @@ function ports(m::AnalogBlock)
     end
     ni = get(p,:ninputs,get(p,:nin,ni))
     no = get(p,:noutputs,get(p,:nout,no))
-    iq = k in (:Transimpedance,:CurrentMirror,:CurrentSum,:Integrator,:LeakyIntegrator) ? :current : :voltage
+    iq = k in (:Transimpedance,:CurrentMirror,:CurrentSum,:Integrator,:LeakyIntegrator,:IntegrateAndFire,:LeakyIntegrateAndFire,:AdaptiveLIF) ? :current : :voltage
     oq = k in (:Conductance,:DifferentialSynapse,:Transconductance,:CurrentMirror,:CurrentSum,
-               :DifferentialPair,:PassiveCrossbar,:SparseCrossbar,:ProgrammableCrossbar,:TransconductanceArray,:SoftmaxCurrent) ? :current : :voltage
+               :DifferentialPair,:PassiveCrossbar,:SparseCrossbar,:ProgrammableCrossbar,:TransconductanceArray,:WinnerTakeAll,:SoftmaxCurrent) ? :current : :voltage
     (input=Port(:input; channels=ni, quantity=iq, impedance=get(p,:input_impedance,nothing)),
      output=Port(:output; channels=no, quantity=get(p,:quantity,oq),
                  impedance=get(p,:output_impedance,nothing), bandwidth=get(p,:bandwidth,Inf)))
@@ -114,4 +114,3 @@ function adapters(a::Port,b::Port)
     result
 end
 adapters(a,b) = adapters(ports(a).output,ports(b).input)
-ports(::Function) = (input=Port(:input),output=Port(:output))

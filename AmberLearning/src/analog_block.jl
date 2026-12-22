@@ -1,20 +1,33 @@
 """
-    AnalogBlock(kind, params, evaluate; build=nothing)
+    AnalogBlock(kind, params; build)
 
-Callable model with nominal SI parameters. The optional electrical builder
-receives an Amber builder, input and output node vectors, ground and a name.
-A builder must prefix internal node and component names with that name.
+A reusable circuit construction recipe. The mandatory builder receives an
+Amber builder, vectors of input and output nodes, ground and an instance name.
+Use Amber.add! to wire it into a larger design or compose_electrical to finish
+a standalone circuit. Blocks do not evaluate signals.
 """
-struct AnalogBlock{P<:NamedTuple,F,B}
+struct AnalogBlock{P<:NamedTuple,B}
     kind::Symbol
     params::P
-    evaluate::F
     build::B
+    function AnalogBlock(kind::Symbol, params::NamedTuple; build)
+        build isa Function || throw(ArgumentError("$kind requires an electrical builder"))
+        new{typeof(params),typeof(build)}(kind,params,build)
+    end
 end
-AnalogBlock(kind, params, evaluate; build=nothing) = AnalogBlock(kind, params, evaluate, build)
-(m::AnalogBlock)(args...; kwargs...) = m.evaluate(args...; kwargs...)
 
-function _wire!(m::AnalogBlock, b, ins, outs, g, name)
-    isnothing(m.build) && throw(ArgumentError("$(m.kind) has no electrical realization"))
-    m.build(b, ins, outs, g, name)
+"""
+    Amber.add!(builder, block; inputs, outputs, ground, name)
+
+Wire a block to existing Amber nodes. Provide a distinct instance name for
+each occurrence. No extra drives, buffers or loads are inserted.
+"""
+function Amber.add!(b::Amber.CircuitBuilder, m::AnalogBlock; inputs, outputs, ground, name)
+    length(inputs) == _inwidth(m) && length(outputs) == _outwidth(m) ||
+        throw(DimensionMismatch("incorrect terminal count for $(m.kind)"))
+    m.build(b, collect(inputs), collect(outputs), ground, Symbol(name))
+    return outputs
 end
+
+_wire!(m::AnalogBlock,b,inputs,outputs,ground,name) =
+    Amber.add!(b,m;inputs,outputs,ground,name)

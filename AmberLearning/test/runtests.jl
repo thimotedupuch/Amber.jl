@@ -3,7 +3,7 @@ import Amber
 
 @testset "RLC" begin
     dt = 1e-6
-    m = Resonator(dt; trainable=(:L, :C))
+    m = rlc_layer(dt; trainable=(:L, :C))
     ps, st = LuxCore.setup(Xoshiro(1), m)
     @test keys(ps) == (:L, :C)
     @test components(m, ps).R == [100.]
@@ -30,13 +30,13 @@ import Amber
     end
     @test compare_reference(teacher, fitted, x).loss < initial / 100
     @test components(m, fitted).R == [100.]
-    @test_throws ArgumentError Resonator(dt; trainable=(:Z,))
-    @test_throws ArgumentError Resonator(dt; L=-1)
+    @test_throws ArgumentError rlc_layer(dt; trainable=(:Z,))
+    @test_throws ArgumentError rlc_layer(dt; L=-1)
     @test_throws DimensionMismatch m(ones(2, 2, 1), ps, st)
 end
 
 @testset "Local and software training" begin
-    m = DifferentialCrossbar([0.002 0.001], [0.001 0.002]; trainable=(:plus,))
+    m = crossbar_layer([0.002 0.001], [0.001 0.002]; trainable=(:plus,))
     ps, st = LuxCore.setup(Xoshiro(2), m)
     x = [1. 0. 1.; 0. 1. -1.]
     y = [0.5 -0.2] * x
@@ -59,7 +59,7 @@ end
 
 @testset "Amber transient" begin
     dt = 1e-7
-    m = Resonator(dt)
+    m = rlc_layer(dt)
     ps = (; C=[log(1.2)])
     wave = Amber.Sine(; frequency=2000., amplitude=1.)
     circuit = amber_circuit(m, ps, wave)
@@ -90,7 +90,7 @@ end
 end
 
 @testset "Gradient voltages" begin
-    m = DifferentialCrossbar([0.002 0.001; 0.001 0.003], fill(0.001, 2, 2))
+    m = crossbar_layer([0.002 0.001; 0.001 0.003], fill(0.001, 2, 2))
     ps = (plus=zeros(2,2), minus=zeros(2,2))
     x = [0.2 0.1; 0.4 -0.5]
     y = [0.1 0.3; 0.2 0.4]
@@ -113,3 +113,5 @@ include("dynamic_blocks.jl")
 include("physical_training.jl")
 include("fidelity.jl")
 include("convolution.jl")
+include("physical_spatial.jl")
+include("block_assembly.jl")

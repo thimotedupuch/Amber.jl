@@ -18,38 +18,30 @@ end
 function _integrator(C, R, initial_voltage)
     C = _dynamic_positive(C, "capacitance")
     isfinite(initial_voltage) || throw(ArgumentError("initial voltage must be finite"))
-    function evaluate(current; dt, state=initial_voltage)
-        dt = _dynamic_positive(dt, "time step")
-        return (state + dt * current / C) / (1 + dt / (R * C))
-    end
     function build(b, inputs, outputs, gnd, name)
         _dynamic_ports(inputs, outputs, 1, 1)
         vin, out = only(inputs), only(outputs)
         Amber.add!(b, Amber.voltage_source(vin, out; dc=0); name=Symbol(name, :_sense))
         Amber.add!(b, Amber.capacitor(out, gnd; value=C, initial_voltage); name=Symbol(name, :_C))
-        if isfinite(R)
-            Amber.add!(b, Amber.resistor(out, gnd; value=R); name=Symbol(name, :_R))
-        end
+        Amber.add!(b, Amber.resistor(out, gnd; value=isfinite(R) ? R : 1e12); name=Symbol(name, :_R))
         return nothing
     end
     kind = isfinite(R) ? :LeakyIntegrator : :Integrator
-    return AnalogBlock(kind, (; C, R, initial_voltage, ninputs=1, noutputs=1), evaluate; build)
+    return AnalogBlock(kind, (; C, R, initial_voltage, ninputs=1, noutputs=1); build)
 end
 
 """
     Integrator(C; initial_voltage=0)
 
-Accumulate current on capacitance C in farads. Call as
-`block(current; dt, state=initial_voltage)` to return the next voltage.
-Electrical assembly accepts current through a zero-volt sensing source.
+Accumulate current in a grounded capacitor through a zero-volt sensing source.
+A 1 TΩ shunt provides a DC path.
 """
 Integrator(C; initial_voltage=0) = _integrator(C, Inf, initial_voltage)
 
 """
     LeakyIntegrator(R, C; initial_voltage=0)
 
-Integrate current with a parallel resistive leak using backward Euler. Call as
-`block(current; dt, state=initial_voltage)` to return the next voltage.
+Integrate current on a grounded capacitor with a parallel resistive leak.
 """
 LeakyIntegrator(R, C; initial_voltage=0) =
     _integrator(C, _dynamic_positive(R, "resistance"), initial_voltage)
@@ -65,19 +57,12 @@ function _state_space(kind, C, A, B, D, E; params=(;), build=nothing)
         throw(DimensionMismatch("incompatible state-space matrices"))
     all(x -> all(isfinite, x), (C, A, B, D, E)) ||
         throw(ArgumentError("state-space matrices must be finite"))
-    function evaluate(input; dt, state=zeros(eltype(C), n))
-        dt = _dynamic_positive(dt, "time step")
-        u = _dynamic_vector(input)
-        x = _dynamic_vector(state)
-        length(u) == m && length(x) == n || throw(DimensionMismatch("incorrect input or state size"))
-        next = (C - dt * A) \ (C * x + dt * (B * u))
-        return (; output=D * next + E * u, state=next)
-    end
     if isnothing(build) && LinearAlgebra.isdiag(C) && all(>(0), LinearAlgebra.diag(C))
         build = (b, inputs, outputs, gnd, name) ->
             _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E)
     end
-    return AnalogBlock(kind, merge(params, (; C, A, B, D, E, ninputs=m, noutputs=p)), evaluate; build)
+    isnothing(build) && throw(ArgumentError("electrical realization requires positive diagonal capacitance"))
+    return AnalogBlock(kind, merge(params, (; C, A, B, D, E, ninputs=m, noutputs=p)); build)
 end
 
 function _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E)
@@ -88,8 +73,10 @@ function _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E)
     readout = hcat(D, E)
     for (i, node) in enumerate(states)
         Amber.add!(b, Amber.capacitor(node, gnd; value=C[i,i]); name=Symbol(name, :_C_, i))
+        g = A[i,i] < 0 ? -A[i,i] : 1.0
+        Amber.add!(b, Amber.conductance(node, gnd; value=g); name=Symbol(name, :_bias_, i))
         for (j, control) in enumerate(controls)
-            gm = injection[i,j]
+            gm = injection[i,j] + (i == j ? g : 0)
             iszero(gm) && continue
             Amber.add!(b, Amber.transconductance(control, gnd, gnd, node; gm);
                 name=Symbol(name, :_gm_, i, :_, j))
@@ -114,11 +101,8 @@ end
 """
     AnalogStateSpace(C, A, B, D, E)
 
-Advance `C dx/dt = A*x + B*u` by backward Euler. Call
-`block(u; dt, state=zeros(size(A, 1)))` to return `(; output, state)`, with
-output measured as `D*x + E*u` at the new state. C may be a matrix or a
-vector of diagonal entries. The step matrix must be invertible. Positive
-diagonal C supports electrical assembly with capacitor states, voltage-controlled
+Build a network for `C dx/dt = A*x + B*u` and measure `D*x + E*u`.
+Positive diagonal capacitances C support capacitor states, voltage-controlled
 current injection, and isolated voltage readout.
 """
 AnalogStateSpace(C, A, B, D, E) = _state_space(:AnalogStateSpace, C, A, B, D, E)
@@ -167,7 +151,7 @@ end
     RCBank(time_constants; resistance=1)
 
 Drive independent RC memories with one voltage. The output contains each stage
-voltage. Evaluation uses the same step interface as `AnalogStateSpace`.
+voltage.
 """
 RCBank(time_constants; resistance=1) = _rc_block(:RCBank, time_constants, resistance)
 
@@ -181,11 +165,9 @@ RCCascade(time_constants; buffered=true) =
     _rc_block(:RCCascade, time_constants, 1; cascade=true, buffered)
 
 """
-    Resonator(dt; R=100, L=1e-3, C=1e-6, trainable=(:C,))
     Resonator(R, L, C; topology=:series)
 
-Form a damped RLC mode. The three-component form uses the state-space step
-interface, with voltage and inductor current as its two states. A series mode
+Form a damped RLC mode. The three-component form builds a circuit. A series mode
 accepts a voltage drive. A parallel mode accepts a current drive encoded as a
 voltage through a unit transconductance in electrical assembly.
 """
@@ -220,18 +202,13 @@ end
     ResonatorBank(modes)
 
 Drive a collection of three-component `Resonator` blocks or `(R, L, C)` tuples
-with a shared input. Returns vectors of mode outputs and per-mode states.
+with a shared input and one electrical output for each mode.
 """
 function ResonatorBank(modes)
     blocks = [mode isa AnalogBlock ? mode : Resonator(mode...) for mode in modes]
     !isempty(blocks) && all(block -> block.kind === :Resonator, blocks) ||
         throw(ArgumentError("expected one or more RLC resonators"))
     n = length(blocks)
-    function evaluate(input; dt, state=[zeros(2) for _ in blocks])
-        length(state) == n || throw(DimensionMismatch("expected one state per mode"))
-        responses = map((block, x) -> block(input; dt, state=x), blocks, state)
-        return (; output=map(r -> only(r.output), responses), state=map(r -> r.state, responses))
-    end
     function build(b, inputs, outputs, gnd, name)
         _dynamic_ports(inputs, outputs, 1, n)
         for i in eachindex(blocks)
@@ -239,10 +216,10 @@ function ResonatorBank(modes)
         end
         return nothing
     end
-    return AnalogBlock(:ResonatorBank, (; modes=blocks, ninputs=1, noutputs=n), evaluate; build)
+    return AnalogBlock(:ResonatorBank, (; modes=blocks, ninputs=1, noutputs=n); build)
 end
 
-"""Independent first-order memories with the `AnalogStateSpace` step interface."""
+"""Independent first-order capacitor memories with a common voltage drive."""
 DiagonalSSM(time_constants) = _rc_block(:DiagonalSSM, time_constants, 1)
 
 """Successive buffered first-order memories, with stage time constants in seconds."""
@@ -287,25 +264,6 @@ function ResonantSSM(modes)
     return _state_space(:ResonantSSM, ones(2n), A, B, D, zeros(n, 1); params=(; modes))
 end
 
-"""
-    NonlinearSSM(states, activation)
-
-Advance unit-capacitance states with `dx/dt = -x + activation.(x + u)` using
-forward Euler. `states` is the state count or a vector of initial values.
-"""
-function NonlinearSSM(states, activation)
-    initial = _ssm_initial(states)
-    n = length(initial)
-    function evaluate(input; dt, state=initial)
-        u = _dynamic_vector(input)
-        x = _dynamic_vector(state)
-        length(u) == length(x) == n || throw(DimensionMismatch("expected one input and value per state"))
-        next = x + _dynamic_positive(dt, "time step") .* (activation.(x + u) - x)
-        return (; output=next, state=next)
-    end
-    return AnalogBlock(:NonlinearSSM, (; initial, activation, ninputs=n, noutputs=n), evaluate)
-end
-
 function _ssm_initial(states)
     states isa Integer && states <= 0 && throw(ArgumentError("state count must be positive"))
     initial = states isa Integer ? zeros(states) : _dynamic_vector(states)
@@ -313,23 +271,54 @@ function _ssm_initial(states)
     return initial
 end
 
-"""
-    GatedSSM(states, gates)
+_local_slope(f, x) = begin
+    h = cbrt(eps(Float64)) * max(1, abs(x))
+    (f(x+h) - f(x-h)) / (2h)
+end
 
-Advance states with unit exponential decay and a gated input. `gates(u)`
-returns a scalar gate or one gate per state for input vector `u`.
-"""
-function GatedSSM(states, gates)
+function _nonlinear_ssm(kind, states, law, partials)
     initial = _ssm_initial(states)
     n = length(initial)
-    function evaluate(input; dt, state=initial)
-        u = _dynamic_vector(input)
-        x = _dynamic_vector(state)
-        length(u) == length(x) == n || throw(DimensionMismatch("expected one input and value per state"))
-        dt = _dynamic_positive(dt, "time step")
-        drive = gates(u) .* u
-        next = exp(-dt) .* x - expm1(-dt) .* drive
-        return (; output=next, state=next)
+    function build(b, inputs, outputs, gnd, name)
+        _dynamic_ports(inputs, outputs, n, n)
+        for i in eachindex(initial)
+            input, output = inputs[i], outputs[i]
+            controls = ((output, gnd), (input, gnd))
+            current(v, _) = law(v[1], v[2])
+            gradient(v, _) = (partials(v[1], v[2])..., 0.0, 0.0)
+            Amber.add!(b, Amber.capacitor(output, gnd; value=1, initial_voltage=initial[i]);
+                name=Symbol(name, :_C_, i))
+            Amber.add!(b, Amber.resistor(output, gnd; value=1); name=Symbol(name, :_leak_, i))
+            Amber.add!(b, Amber.behavioral_current_source(controls, gnd, output; current, gradient);
+                name=Symbol(name, :_drive_, i))
+        end
+        return nothing
     end
-    return AnalogBlock(:GatedSSM, (; initial, gates, ninputs=n, noutputs=n), evaluate)
+    return AnalogBlock(kind, (; initial, ninputs=n, noutputs=n); build)
+end
+
+"""
+    NonlinearSSM(states, activation; derivative)
+
+Build independent grounded capacitor states with unit leakage and injected
+current `activation(x + u)`. Provide a local derivative for the current law,
+or use its default finite-difference derivative. `states` is the state count
+or a vector of capacitor initial voltages.
+"""
+function NonlinearSSM(states, activation; derivative=x -> _local_slope(activation, x))
+    law(x, u) = activation(x + u)
+    partials(x, u) = (derivative(x + u), derivative(x + u))
+    return _nonlinear_ssm(:NonlinearSSM, states, law, partials)
+end
+
+"""
+    GatedSSM(states, gates; derivative)
+
+Build capacitor states with unit leakage and injected current `gates(u)*u`.
+`gates` is a scalar constitutive law applied independently to each input.
+"""
+function GatedSSM(states, gates; derivative=u -> _local_slope(gates, u))
+    law(x, u) = gates(u) * u
+    partials(x, u) = (0.0, gates(u) + derivative(u) * u)
+    return _nonlinear_ssm(:GatedSSM, states, law, partials)
 end

@@ -3,7 +3,7 @@ struct SeriesRLC{T}
 end
 
 """Series R, L and grounded C. Drive in volts, read capacitor voltage at step ends."""
-function Resonator(dt::T; R=100, L=1e-3, C=1e-6, trainable=(:C,)) where {T<:AbstractFloat}
+function rlc_layer(dt::T; R=100, L=1e-3, C=1e-6, trainable=(:C,)) where {T<:AbstractFloat}
     isfinite(dt) && dt > 0 || throw(ArgumentError("expected a positive time step"))
     return CircuitLayer(SeriesRLC(dt), (; R=T[R], L=T[L], C=T[C]);
         inputs=(:vin,), outputs=(:vout,), trainable)
@@ -43,7 +43,7 @@ struct DifferentialCrossbarKernel{T}
 end
 
 """Differential conductance matrices (S) with a transimpedance readout (Ω)."""
-function DifferentialCrossbar(plus::AbstractMatrix{T}, minus::AbstractMatrix{T};
+function crossbar_layer(plus::AbstractMatrix{T}, minus::AbstractMatrix{T};
                   resistance=1000, trainable=(:plus, :minus)) where {T<:AbstractFloat}
     size(plus) == size(minus) || throw(DimensionMismatch("unmatched conductance arrays"))
     r = T(resistance)
@@ -122,18 +122,17 @@ function _wire!(m::CircuitLayer{<:SeriesRLC}, b, ins, outs, g, name)
 end
 
 function _wire!(m::CircuitLayer{<:DifferentialCrossbarKernel}, b, ins, outs, g, name)
+    _wire_crossbar!(m.nominal,m.simulate.resistance,b,ins,outs,g,name)
+end
+
+function _wire_crossbar!(params,resistance,b,ins,outs,g,name)
     for (i,out) in enumerate(outs)
-        Amber.add!(b,Amber.resistor(out,g;value=m.simulate.resistance);name=Symbol(name,:_R,i))
+        Amber.add!(b,Amber.resistor(out,g;value=resistance);name=Symbol(name,:_R,i))
         for (j,vin) in enumerate(ins)
             for (key,a,c) in ((:plus,g,out),(:minus,out,g))
-                gm = m.nominal[key][i,j]
+                gm = params[key][i,j]
                 Amber.add!(b,Amber.transconductance(vin,g,a,c;gm);name=Symbol(name,:_,key,:_,i,:_,j))
             end
         end
     end
-end
-
-function _apply(m::CircuitLayer{<:DifferentialCrossbarKernel}, x::Union{Number,AbstractVector})
-    y = m.simulate(reshape(_as_channels(x),:,1),m.nominal)
-    _one_or_many(vec(y))
 end

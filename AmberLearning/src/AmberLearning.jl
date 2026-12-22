@@ -93,6 +93,7 @@ end
 export Conductance, DifferentialSynapse, Crossbar, PassiveCrossbar, DifferentialCrossbar
 export TransconductanceArray, SparseCrossbar, ProgrammableCrossbar, ResistiveMixer, Bias
 include("blocks/linear.jl")
+include("blocks/differential_crossbar.jl")
 
 export DifferentialPair, Rectifier, SaturatingAmplifier, SoftRectifier, Threshold
 export SchmittTrigger, DeadZone, FullWaveRectifier
@@ -135,7 +136,7 @@ export ThermalNoise
 include("blocks/stochastic.jl")
 
 export Sequential, Parallel, Feedback, Residual, ArrayBlock, Network, compose_electrical
-export compose_functional
+export rlc_layer, crossbar_layer
 include("composition.jl")
 
 export ports, check_connection, adapters

@@ -1,6 +1,6 @@
 @testset "Shared convolution control buses" begin
-    for (model,x) in ((AnalogConv1D([2.,-1.];input_shape=3), [1.,2.,4.]),
-                      (AnalogConv2D([2. -1.];input_shape=(2,2)),[1. 2.;3. 4.]))
+    for (model,x,expected) in ((AnalogConv1D([2.,-1.];input_shape=3), [1.,2.,4.], [0.,0.]),
+                      (AnalogConv2D([2. -1.];input_shape=(2,2)),[1. 2.;3. 4.], [0.,2.]))
         n = length(x)
         names = ntuple(i->Symbol(:x,i),n)
         inputs = NamedTuple{names}(ntuple(i->"Drive_$i.dc",n))
@@ -9,7 +9,6 @@
             trainable=(a="stage_weight_1.dc",b="stage_weight_2.dc"),linear=(:a,:b))
         ps,st = LuxCore.setup(Xoshiro(1),layer)
         batch = reshape(x,:,1)
-        expected = vec(model(x))
         @test vec(first(layer(batch,ps,st))) ≈ expected atol=1e-8
         target = ones(2,1)
         grad = loss_gradient(layer,ps,batch,target).gradient

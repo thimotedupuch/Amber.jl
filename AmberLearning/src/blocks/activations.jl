@@ -54,15 +54,34 @@ Threshold(level) = _static_unary(:Threshold, (; level),
     x -> x >= level ? one(x) : zero(x), zero)
 
 """
-    SchmittTrigger(low, high; initial)
+    SchmittTrigger(low, high; initial=false, tau=1e-6)
 
 Switch at separate rising and falling thresholds and retain the previous state between
-them.
+them. The storage time constant is `tau` in seconds. The zero-state circuit
+initialization corresponds to `initial`. Start inside the band to retain that state.
 """
-function SchmittTrigger(low, high; initial=false)
-    low < high || throw(ArgumentError("Schmitt thresholds must be strictly ordered"))
-    return AnalogBlock(:SchmittTrigger, (; low, high, initial=Bool(initial)),
-        (x, previous=Bool(initial)) -> x >= high || (x > low && previous))
+function SchmittTrigger(low, high; initial=false, tau=1e-6)
+    isfinite(low) && isfinite(high) && low < high ||
+        throw(ArgumentError("Schmitt thresholds must be strictly ordered and finite"))
+    _static_positive((tau,))
+    initial = Bool(initial)
+    return AnalogBlock(:SchmittTrigger, (; low, high, initial, tau);
+        build=(b, inputs, outputs, gnd, name) -> begin
+            _static_arity(inputs, outputs, 1, 1)
+            input = only(inputs)
+            if initial
+                inverted = Amber.node!(b, Symbol(name, :_inverted))
+                reference = Amber.node!(b, Symbol(name, :_reference))
+                Amber.add!(b, Amber.voltage_source(reference, gnd; dc=1); name=Symbol(name, :_bias))
+                _static_vcvs!(b, inverted, gnd, only(outputs), reference, -1, Symbol(name, :_invert))
+                comparator = Amber.hysteretic_comparator(gnd, input, inverted, gnd;
+                    lower=-high, upper=-low, low=0, high=1, tau)
+            else
+                comparator = Amber.hysteretic_comparator(input, gnd, only(outputs), gnd;
+                    lower=low, upper=high, low=0, high=1, tau)
+            end
+            Amber.add!(b, comparator; name)
+        end)
 end
 
 """
@@ -89,7 +108,7 @@ function _static_ordered(low, high)
 end
 
 function _static_unary(kind, params, transfer, slope; current=false)
-    return AnalogBlock(kind, params, x -> transfer.(x); build=(b, inputs, outputs, gnd, name) -> begin
+    return AnalogBlock(kind, params; build=(b, inputs, outputs, gnd, name) -> begin
         _static_arity(inputs, outputs, 1, 1)
         controls = ((only(inputs), gnd),)
         gradient = (v, t) -> (slope(v[1]), zero(v[2]), zero(v[3]), zero(v[4]))

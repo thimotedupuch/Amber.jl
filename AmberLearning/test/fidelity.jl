@@ -1,18 +1,17 @@
 @testset "Realization fidelity" begin
     amp = Amplifier(2.0)
-    @test realize(amp, :mathematical)(0.5) == 1
+    @test_throws ArgumentError realize(amp, :mathematical)
     @test realize(amp, :behavioral) === amp
     @test typeof(realize(amp, :electrical)) == typeof(compose_electrical(amp))
     @test_throws ArgumentError realize(amp, :device)
     @test_throws ArgumentError realize(amp, :behavioral; parameters=(gain=3.0,))
     factory = (_, p) -> Amplifier(p.gain; p.bandwidth)
-    @test realize(amp, :device; parameters=(gain=3.0,), factory)(2.0) == 6
-    @test realize(amp, :mathematical; parameters=(gain=3.0,), factory)(2.0) == 6
+    @test realize(amp, :device; parameters=(gain=3.0,), factory).params.gain == 3
 
     layer = CircuitLayer((x, c) -> x .* c.gain, (gain=[2.0],); inputs=(:x,), outputs=(:y,))
     @test realize(layer, :mathematical; parameters=(gain=[4.0],))([1.0, 2.0]) == [4.0, 8.0]
 
-    resonator = Resonator(1e-6)
+    resonator = rlc_layer(1e-6)
     revised_design = realize(resonator, :electrical; parameters=(R=[200.0],))
     @test revised_design.root_ir.primitives[2].parameters.value == 200.0
 
