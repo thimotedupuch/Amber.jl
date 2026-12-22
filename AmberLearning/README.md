@@ -69,3 +69,33 @@ size, while multipliers and routing scale with the number of tap uses.
 Each source's adjoint collects contributions from all its uses. Ideal control
 buses omit routing resistance, parasitic capacitance, device mismatch,
 control input current and the cost of driving the bus.
+
+## Continuous-time architectures
+
+The architecture constructors in `src/blocks` use the same electrical
+interface as the elementary stages. Their docstrings specify pin order,
+units and approximations. The circuit has no implicit token clock. Stored
+voltages evolve throughout a transient, including during readout. Use
+explicit control pins for capture, write, reset and phase timing.
+
+- Arithmetic, normalization, residual paths, routing and structured
+  projections use controlled sources, multipliers and summing circuits.
+  A gated expert output alone does not turn off that expert's power supply.
+- Continuous recurrent cells and selective state-space stages model
+  charging, leakage and feedback. Their time constants and stimulus duration
+  determine retention. They do not reproduce a discrete recurrence exactly.
+- Temporal convolutions reuse physical taps on delayed signals. Spectral
+  and phase circuits use explicit references, filters and oscillator stages.
+- Attention heads read simultaneous key and value voltages. A local head
+  uses a finite charge bank with external slot selection. Every slot
+  participates in normalization, so initialize the bank before reading.
+- Matrix memories use one capacitor per coefficient, isolated sensing and
+  physical product stages. Linear attention is unnormalized. Delta memories
+  correct the stored matrix continuously while the write gate is active.
+- Stochastic circuits accept external noise or a seeded piecewise-linear
+  excitation. The waveform knot spacing controls its spectrum independently
+  of the adaptive solver step. The excitation has a finite duration.
+
+The [training roadmap](docs/entrainement.md) records future work on
+optimization, calibration and robustness. Local plasticity circuits model
+electrical changes of state during an experiment.

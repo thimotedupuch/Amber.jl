@@ -46,7 +46,7 @@ Integrate current on a grounded capacitor with a parallel resistive leak.
 LeakyIntegrator(R, C; initial_voltage=0) =
     _integrator(C, _dynamic_positive(R, "resistance"), initial_voltage)
 
-function _state_space(kind, C, A, B, D, E; params=(;), build=nothing)
+function _state_space(kind, C, A, B, D, E; params=(;), build=nothing, coupling_factors=nothing)
     C = C isa AbstractVector ? Matrix(LinearAlgebra.Diagonal(C)) : float.(Matrix(C))
     A, B, D, E = map(x -> float.(Matrix(x)), (A, B, D, E))
     n = size(A, 1)
@@ -59,18 +59,27 @@ function _state_space(kind, C, A, B, D, E; params=(;), build=nothing)
         throw(ArgumentError("state-space matrices must be finite"))
     if isnothing(build) && LinearAlgebra.isdiag(C) && all(>(0), LinearAlgebra.diag(C))
         build = (b, inputs, outputs, gnd, name) ->
-            _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E)
+            _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E; coupling_factors)
     end
     isnothing(build) && throw(ArgumentError("electrical realization requires positive diagonal capacitance"))
     return AnalogBlock(kind, merge(params, (; C, A, B, D, E, ninputs=m, noutputs=p)); build)
 end
 
-function _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E)
+function _wire_state_space!(b, inputs, outputs, gnd, name, C, A, B, D, E; coupling_factors=nothing)
     _dynamic_ports(inputs, outputs, size(B, 2), size(D, 1))
     states = [Amber.node!(b, Symbol(name, :_state_, i)) for i in axes(A, 1)]
     controls = vcat(states, inputs)
     injection = hcat(A, B)
     readout = hcat(D, E)
+    if !isnothing(coupling_factors)
+        left, right = coupling_factors
+        intermediate = [Amber.node!(b, Symbol(name,:_rank_,i)) for i in axes(right,2)]
+        for (i, node) in enumerate(intermediate)
+            _ct_sum!(b, states, node, gnd, Symbol(name,:_rank_sum_,i), view(right,:,i))
+        end
+        append!(controls, intermediate)
+        injection = hcat(injection, left)
+    end
     for (i, node) in enumerate(states)
         Amber.add!(b, Amber.capacitor(node, gnd; value=C[i,i]); name=Symbol(name, :_C_, i))
         g = A[i,i] < 0 ? -A[i,i] : 1.0

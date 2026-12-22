@@ -135,6 +135,71 @@ include("blocks/interfaces.jl")
 export ThermalNoise
 include("blocks/stochastic.jl")
 
+export Sigmoid, SiLU, GLU, SwiGLU, GEGLU, Bilinear, HadamardProduct, MultiplicativeMixer
+export RMSNorm, LayerNorm, GroupNorm, ChannelNorm, MeanSubtraction, RMSDetector
+export AnalogDivider, SquareRoot, Squarer, DotProduct, CosineSimilarity, OuterProduct
+include("blocks/arithmetic.jl")
+
+export WeightedResidual, LayerScale, GatedResidual, Highway, DenseConnectivity, PreNorm
+export PostNorm, Concatenate
+include("blocks/residual.jl")
+
+export LowRankLinear, DiagonalLinear, BandedLinear, OrthogonalMixer, ButterflyTransform
+export HadamardTransform, Permutation, GivensRotation, SkewSymmetricCoupling
+include("blocks/structured.jl")
+
+export Downsample, Upsample, InterpolationGrid, AntiAliasingFilter, Decimator
+export ChannelProjection, Bottleneck, SkipConnection, FeatureFusion, Pyramid
+include("blocks/multiscale.jl")
+
+export Router, TopKCompetition, CurrentSteering, AnalogMultiplexer, AnalogDemultiplexer
+export ExpertBank, MixtureOfExperts, BiasGating, PowerGating
+include("blocks/routing.jl")
+
+export Clock, PulseGenerator, NonOverlappingClock, Reset, TrackAndHold, SwitchedCapacitor
+export ChargeSharing, AnalogRegister, ShiftRegister, MemoryBank, ReadWriteController
+export EventDetector
+include("blocks/timing.jl")
+
+include("blocks/switched_capacitors.jl")
+
+export DynamicSynapse, PlasticSynapse, HebbianSynapse, OjaSynapse, STDP, EligibilityTrace
+export ShortTermDepression, ShortTermFacilitation, MemristiveSynapse, HomeostaticPlasticity
+include("blocks/plasticity.jl")
+
+export NoiseSource, ShotNoise, NoiseMixer, StochasticComparator, ProbabilisticBit
+export StochasticNeuron, LangevinCell, BoltzmannNetwork, AnnealingControl
+include("blocks/probabilistic.jl")
+
+export RecurrentCell, GRUCell, LSTMCell, ForgetGate, UpdateGate, ResetGate, LiquidCell
+export LiquidNetwork, ContinuousTimeRNN
+include("blocks/recurrent.jl")
+
+export SelectiveSSM, SelectiveReadout, VariableTimeConstant, VariableDamping
+export TunableResonator, ComplexSSM, MIMOSSM, LowRankSSM, StateMixer, MultiscaleSSM
+include("blocks/selective_dynamics.jl")
+
+export DelayLine, TappedDelayLine, AnalogFIR, AnalogIIR, CausalConv1D, DilatedConv1D
+export DepthwiseConv, PointwiseConv, SeparableConv, TemporalConv, FilterBank, Biquad
+include("blocks/temporal.jl")
+
+export QuadratureOscillator, IQMixer, IQDemodulator, EnvelopeDetector, PhaseShifter
+export AllPassFilter, BandPassBank, SpectralProjection, SpectralMixer, WaveletBank
+export LockInAmplifier
+include("blocks/spectral.jl")
+
+export TimeEncoding, SinusoidalEncoding, RotaryEmbedding, PhaseEncoding, DelayEncoding
+export QuadratureRotation
+include("blocks/encoding.jl")
+
+export CapacitorArray, AnalogMemoryCell, OuterProductWriter, MatrixIntegrator, MatrixMemory
+export LinearAttention, FastWeightMemory, DeltaRuleMemory, GatedDeltaMemory
+include("blocks/associative_memory.jl")
+
+export Correlation, QueryProjection, KeyProjection, ValueProjection, AttentionHead
+export LocalAttention, MultiHeadAttention, CrossAttention, KVMemory
+include("blocks/attention.jl")
+
 export Sequential, Parallel, Feedback, Residual, ArrayBlock, Network, compose_electrical
 export rlc_layer, crossbar_layer
 include("composition.jl")
